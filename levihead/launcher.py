@@ -241,6 +241,14 @@ class LauncherShell:
         root = result["root"]
         manifest_info: dict[str, Any] = result["manifest"] or {}
         src = self._device_path(path)
+        # Packs built by the agent usually live on the host side of the chroot.
+        # Make sure the device shell can open them.
+        local = Path(path)
+        if local.exists() and not str(src).startswith(("/sdcard/", "/data/")):
+            remote = "/data/local/tmp/levihead/" + local.name
+            self.device.sh("mkdir -p /data/local/tmp/levihead", timeout=30)
+            self.device.copy_to_device(str(local), remote)
+            src = remote
         targets = [self.device.mods_dir, self.device.version_mods_dir()]
         installed = []
         for base in targets:
