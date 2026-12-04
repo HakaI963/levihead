@@ -126,17 +126,23 @@ app frame pipeline, not Android `screencap`.
 ### Touch latency
 
 The root engine keeps a shell-UID `TouchInjector` process alive and feeds it
-MotionEvents over a pipe. The monitor sends touches through a background queue
-to the engine's local control socket; the UI thread never spawns `input` or
-blocks on a socket.
+multi-pointer MotionEvents over a pipe. The monitor sends **full pointer
+snapshots** through a background queue to the engine's local control socket;
+the UI thread never spawns `input` or blocks on a socket. Two-finger
+move + look is supported.
 
 ## Mod workflow (`.levipack`)
 
 ```text
 levihead_mod_pack {"source":"/path/src","name":"MyMod","entry":"libmymod.so"}
-levihead_mod_install {"path":"...levipack","force":true,"enable":false}
+levihead_mod_add {"path":"...levipack","enable":false}
 levihead_world_enter {"name":"My World","retries":3}
 ```
+
+`levihead_mod_add` accepts a host file, `/sdcard/...`, `/data/...`,
+`/root/...`, a directory (pack or source), or an `http(s)://` URL. It stages
+the pack through the device chroot, validates it, installs it disabled, and
+only enables it when `enable=true`.
 
 If the game crashes or the retry loop fails:
 
@@ -179,9 +185,11 @@ Key paths:
 - Real game: 1920×1080, 58–63 fps (options: render distance 8, fast graphics).
 - Monitor: raw 1920×1080 stream, observed 60 fps.
 - World enter: cold-start URI, top activity `MinecraftActivity`, HUD ticks.
-- Touch: shell-UID MotionEvent injection; a swipe changes the game frame.
+- Touch: shell-UID single- and multi-touch MotionEvent injection; a two-pointer
+  gesture changes the game frame.
 - Screenshot: app-frame capture with no `screencap`.
-- MCP: initialize, tools/list, status, doctor, logs, root, frame.
+- MCP: initialize, tools/list (33), status, doctor, logs (logcat + native
+  hook log), root, frame, direct mod add/uninstall.
 - Mods: only LeviControl enabled; others quarantined.
 
 ## Limitations

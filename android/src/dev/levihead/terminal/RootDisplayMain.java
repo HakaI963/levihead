@@ -17,6 +17,7 @@ import android.view.InputEvent;
 import android.view.MotionEvent;
 import java.lang.reflect.Method;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -509,6 +510,41 @@ public class RootDisplayMain {
         return input("motionevent", action.toUpperCase(), String.valueOf(x), String.valueOf(y));
     }
 
+
+    private static synchronized String injectMulti(String kind, int index,
+                                                   JSONArray pointers) throws Exception {
+        if (pointers == null || pointers.length() == 0)
+            return new JSONObject().put("ok", false).put("error", "no pointers").toString();
+        if (touchIn != null) {
+            StringBuilder line = new StringBuilder("m ").append(kind).append(' ')
+                    .append(index).append(' ').append(pointers.length());
+            for (int i = 0; i < pointers.length(); i++) {
+                JSONArray p = pointers.getJSONArray(i);
+                line.append(' ').append(p.getInt(0)).append(' ')
+                        .append(p.getInt(1)).append(' ').append(p.getInt(2));
+            }
+            line.append('\n');
+            try {
+                touchIn.write(line.toString());
+                touchIn.flush();
+                return new JSONObject().put("ok", true).put("mode", "shell-injector")
+                        .put("kind", kind).put("pointers", pointers.length()).toString();
+            } catch (Throwable t) {
+                logmsg("multi inject write failed: " + t);
+                touchIn = null;
+            }
+        }
+        // Single-pointer fallback only.
+        if (pointers.length() == 1) {
+            JSONArray p = pointers.getJSONArray(0);
+            String single = kind.equals("pointer_down") ? "down"
+                    : kind.equals("pointer_up") ? "up" : kind;
+            return injectTouch(single, p.getInt(1), p.getInt(2));
+        }
+        return new JSONObject().put("ok", false)
+                .put("error", "multi-touch injector unavailable").toString();
+    }
+
     private static void startInputServer() {
         try {
             inputServer = new LocalServerSocket("levihead.input");
@@ -641,6 +677,9 @@ public class RootDisplayMain {
         try {
             if (action.equals("create")) return create(request);
             if (action.equals("launch")) return launch(request);
+            if (action.equals("touch"))
+                return injectMulti(request.getString("kind"),
+                        request.optInt("index", 0), request.getJSONArray("pointers"));
             if (action.equals("down") || action.equals("move") || action.equals("up"))
                 return injectTouch(action, request.getInt("x"), request.getInt("y"));
             if (action.equals("tap"))

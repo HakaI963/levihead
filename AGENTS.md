@@ -40,8 +40,9 @@ If something is broken, call `levihead_fix` first, then `levihead_doctor` and
 
 ## Building/loading a mod
 
-Use `levihead_mod_pack` to build a `.levipack` from a source directory, then
-`levihead_mod_install` (disabled unless `enable=true`), then
+Use `levihead_mod_pack` to build a `.levipack`, or `levihead_mod_add` to add
+one directly from a host file, `/sdcard`, `/data`, `/root`, a directory, or an
+`http(s)://` URL. New mods are disabled unless `enable=true`. Then
 `levihead_world_enter {"name":"My World","retries":3}`. If it crashes, call
 `levihead_mods_enforce` (only LeviControl, quarantine=true), reload the world,
 and read `levihead_logs` before trying again. Never leave all mods enabled.
@@ -75,7 +76,9 @@ full-resolution `screencap` for the live view.
 
 - Virtual display is **1920x1080** and the real game runs at 58-63 fps.
 - The monitor preview is a raw `levihead.video` local-socket stream, verified at
-  **60 fps raw at 1920x1080** with a 3-buffer free list. Do not swap it for
+  **60 fps raw at 1920x1080** with a 3-buffer free list.
+- Multi-touch is supported: full pointer snapshots -> shell-UID multi-pointer
+  MotionEvents. Do not swap it for
   JPEG/`screencap` and do not lower the display to 720p/20fps.
 - `frame.jpg` and `levihead_screenshot` are app-side captures; they work in the
   background. Never use Android `screencap` or OCR.

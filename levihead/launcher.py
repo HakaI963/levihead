@@ -233,22 +233,97 @@ class LauncherShell:
             return "/sdcard/" + path[len("/storage/emulated/0/"):]
         return path
 
+
+    def _resolve_pack(self, path: str) -> str:
+        """Resolve a .levipack from host, device root, directory, or URL.
+
+        Returns a host-readable file path.  Device paths are copied through
+        /proc/1/root; URLs are downloaded on the host.
+        """
+        raw = str(path).strip()
+        if raw.startswith("file://"):
+            raw = raw[7:]
+        if raw.startswith(("http://", "https://")):
+            import urllib.request
+            name = raw.split("?", 1)[0].rstrip("/").split("/")[-1] or "download.levipack"
+            target = Path("/tmp/opencode") / (
+                f"{int(time.time() * 1000)}-levihead-{name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(raw, str(target))
+            return str(target)
+        # Device paths (visible under /proc/1/root, possibly not in the host /).
+        device_prefixes = ("/sdcard/", "/storage/", "/data/", "/root/",
+                           "/system/", "/vendor/", "/product/", "/mnt/",
+                           "/apex/", "/proc/1/root/")
+        if raw.startswith(device_prefixes):
+            dev = raw[len("/proc/1/root"):] if raw.startswith("/proc/1/root/") else raw
+            q = shlex.quote(dev)
+            kind = self.device.sh(
+                f"if [ -d {q} ]; then echo dir; elif [ -f {q} ]; then echo file; fi"
+            ).strip()
+            target = None
+            chosen = None
+            if kind == "dir":
+                chosen = self.device.sh(
+                    f"find {q} -type f -name '*.levipack' 2>/dev/null | "
+                    "xargs -r ls -t 2>/dev/null | head -1").strip()
+                if not chosen:
+                    raise CommandError(f"no .levipack in device directory {dev}")
+            elif kind == "file":
+                chosen = dev
+            else:
+                raise CommandError(f"device path not found: {dev}")
+            target = Path("/tmp/opencode") / (
+                f"{int(time.time() * 1000)}-{Path(chosen).name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Stage through /data/local/tmp: the host can't reliably read
+            # /proc/1/root/sdcard directly, but the device root can.
+            staged = "/data/local/tmp/levihead/resolve-" + Path(chosen).name
+            self.device.sh(f"mkdir -p /data/local/tmp/levihead; "
+                           f"cp {shlex.quote(chosen)} {shlex.quote(staged)}",
+                           check=True)
+            import subprocess
+            subprocess.run(["sudo", "-n", "cp",
+                            self.device.host_root + staged, str(target)],
+                           check=True, capture_output=True)
+            subprocess.run(["sudo", "-n", "chmod", "644", str(target)],
+                           check=False, capture_output=True)
+            return str(target)
+        p = Path(raw)
+        if not p.is_absolute():
+            p = (Path.cwd() / p).resolve()
+        if p.is_dir():
+            found = sorted(p.glob("*.levipack"),
+                           key=lambda x: x.stat().st_mtime, reverse=True)
+            if found:
+                return str(found[0])
+            # A source directory: build a pack, then use it.
+            packed = self.mod_pack(str(p))
+            return packed["path"]
+        if not p.is_file():
+            raise CommandError(f"mod path not found: {raw}")
+        return str(p)
+
+    def mod_add(self, path: str, enable: bool = False,
+                force: bool = True) -> dict[str, Any]:
+        """Direct mod add from any path/URL; installed disabled by default."""
+        result = self.mod_install(path, force=force, enable=enable)
+        result["added"] = True
+        return result
+
     def mod_install(self, path: str, force: bool = False,
                     enable: bool | None = None) -> dict[str, Any]:
-        result = self.mod_validate(path)
+        local = Path(self._resolve_pack(path))
+        result = self.mod_validate(str(local))
         if not result["ok"]:
             raise CommandError("invalid .levipack: " + "; ".join(result["errors"]))
         root = result["root"]
         manifest_info: dict[str, Any] = result["manifest"] or {}
-        src = self._device_path(path)
-        # Packs built by the agent usually live on the host side of the chroot.
-        # Make sure the device shell can open them.
-        local = Path(path)
-        if local.exists() and not str(src).startswith(("/sdcard/", "/data/")):
-            remote = "/data/local/tmp/levihead/" + local.name
-            self.device.sh("mkdir -p /data/local/tmp/levihead", timeout=30)
-            self.device.copy_to_device(str(local), remote)
-            src = remote
+        remote = ("/data/local/tmp/levihead/"
+                  f"{int(time.time() * 1000)}-{local.name}")
+        self.device.sh("mkdir -p /data/local/tmp/levihead", timeout=30)
+        self.device.copy_to_device(str(local), remote)
+        src = remote
         targets = [self.device.mods_dir, self.device.version_mods_dir()]
         installed = []
         for base in targets:
@@ -754,6 +829,10 @@ class LauncherShell:
                                         opts.get("enable"))
             if sub in ("enable", "disable"):
                 return self.mod_enable(args[0], sub == "enable")
+            if sub in ("add", "direct"):
+                return self.mod_add(str(opts.get("path") or args[0]),
+                                    bool(opts.get("enable", False)),
+                                    bool(opts.get("force", True)))
             if sub == "pack":
                 return self.mod_pack(
                     str(opts.get("source") or args[0]),

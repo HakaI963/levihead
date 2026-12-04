@@ -40,12 +40,14 @@ web remake, and not a substitute engine. The phone screen stays usable.
 | `levihead_world_enter` | `{name}` cold-start into a world; waits for HUD |
 | `levihead_screenshot` | copy the current live frame (fast) |
 | `levihead_frame` | same, no fresh `screencap` |
-| `levihead_logs` | `{lines, grep}` live logcat |
+| `levihead_logs` | `{lines, grep}` logcat + native hook log |
 | `levihead_root` | `{command}` root shell on the device |
 | `levihead_native_state` | parsed native mod state (`hud`, `scr`, `ci`, `lp`) |
 | `levihead_native` | raw mod command (`openinv`, `hud N`, `ci N`, `lp N`) |
 | `levihead_mods_list` | installed/enabled/quarantined mods |
 | `levihead_mods_enforce` | enable only LeviControl (or `only`) |
+| `levihead_mod_add` | direct add from any host/device/root path, dir, or URL |
+| `levihead_mod_uninstall` | remove an installed mod |
 | `levihead_mod_pack` | build a `.levipack` from a source directory |
 | `levihead_mod_install` | install a `.levipack`; disabled unless `enable=true` |
 | `levihead_mod_restore` | restore a quarantined mod |
@@ -80,9 +82,11 @@ web remake, and not a substitute engine. The phone screen stays usable.
 
 1. Create the source directory with the entry `.so` (and optional
    `manifest.json`).
-2. `levihead_mod_pack` `{"source":"/path/src","name":"MyMod","entry":"libmymod.so"}`
-   → returns `path` and validation.
-3. `levihead_mod_install` `{"path":"...levipack","force":true,"enable":false}`.
+2. Build with `levihead_mod_pack` `{"source":"/path/src","name":"MyMod","entry":"libmymod.so"}`,
+   or use a ready `.levipack`.
+3. Add it with `levihead_mod_add` `{"path":"...levipack","enable":false}`.
+   `path` may be a host file, `/sdcard/...`, `/data/...`, `/root/...`,
+   a directory containing a pack or source, or an `http(s)://` URL.
 4. `levihead_world_enter` `{"name":"My World","retries":3}`.
 5. If it crashes/retries fail: `levihead_mods_enforce`
    `{"only":["LeviControl"],"quarantine":true}` then `levihead_world_enter`
@@ -95,6 +99,8 @@ web remake, and not a substitute engine. The phone screen stays usable.
   own FPS overlay shows 58–63).
 - The monitor preview uses a raw `levihead.video` local-socket stream and a
   3-buffer free list. It has been verified at **60 fps raw at 1920×1080**.
+- Multi-touch is supported: the monitor sends full pointer snapshots and the
+  shell-UID injector builds multi-pointer MotionEvents.
 - `frame.jpg` is only a low-rate snapshot for the terminal/MCP; do not use
   `screencap` for the live view and do not reduce the display to 720p/20fps.
 - Screenshots/`frame.jpg` are produced by the app's frame pipeline, even in

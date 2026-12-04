@@ -112,10 +112,20 @@ class McpServer:
                                       a.get("enable"))
 
 
+
+    def _mod_add(self, a: dict[str, Any]) -> Any:
+        return self.shell.mod_add(str(a["path"]),
+                                  bool(a.get("enable", False)),
+                                  bool(a.get("force", True)))
+
     def _mod_pack(self, a: dict[str, Any]) -> Any:
         return self.shell.mod_pack(
             str(a["source"]), a.get("name"), str(a.get("version", "1.0.0")),
             a.get("entry"), a.get("out"))
+
+
+    def _mod_uninstall(self, a: dict[str, Any]) -> Any:
+        return {"uninstalled": self.shell.mod_uninstall(str(a["id"]))}
 
     def _mod_restore(self, a: dict[str, Any]) -> Any:
         return self.shell.restore_mod(str(a["id"]),
@@ -192,7 +202,7 @@ class McpServer:
             tool("levihead_doctor", "Check root, display, ports, mods, frame, and list issues."),
             tool("levihead_fix", "Quarantine extra mods, repair display/engine and cold-start a world.",
                  {"world": s, "timeout": i}),
-            tool("levihead_logs", "Live logcat tail, optionally filtered by a regex.",
+            tool("levihead_logs", "Live logcat plus the native LeviControl hook log, optionally filtered by a regex.",
                  {"lines": i, "grep": s}),
             tool("levihead_root", "Run a command as root on the Android device.",
                  {"command": s, "timeout": i}, ["command"]),
@@ -212,8 +222,14 @@ class McpServer:
                  {"only": {"type": "array", "items": s}, "quarantine": b}),
             tool("levihead_mod_install", "Install a .levipack; disabled unless enable=true.",
                  {"path": s, "force": b, "enable": b}, ["path"]),
+            tool("levihead_mod_uninstall", "Remove an installed mod by its root directory name.",
+                 {"id": s}, ["id"]),
             tool("levihead_mod_restore", "Restore a quarantined mod and optionally enable it.",
                  {"id": s, "enable": b}, ["id"]),
+            tool("levihead_mod_add",
+                 "Direct mod add from any host/device/root path, a directory, or an http(s) URL. "
+                 "Installs disabled unless enable=true.",
+                 {"path": s, "enable": b, "force": b}, ["path"]),
             tool("levihead_mod_pack",
                  "Build a .levipack (preload-native) from a source directory. "
                  "Source must contain the entry .so; manifest.json is optional.",
@@ -263,6 +279,8 @@ class McpServer:
             "levihead_mods_list": self._mods_list,
             "levihead_mods_enforce": self._mods_enforce,
             "levihead_mod_install": self._mod_install,
+            "levihead_mod_add": self._mod_add,
+            "levihead_mod_uninstall": self._mod_uninstall,
             "levihead_mod_restore": self._mod_restore,
             "levihead_mod_pack": self._mod_pack,
             "levihead_native": self._native,

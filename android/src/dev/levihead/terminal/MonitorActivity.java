@@ -28,6 +28,8 @@ import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -147,9 +149,19 @@ public class MonitorActivity extends Activity {
     };
 
 
-    private void enqueueTouch(String action, int x, int y) {
+    private void enqueueTouch(String kind, int index, List<int[]> pointers) {
         // Non-blocking: the UI thread must never wait on the input transport.
-        touchQueue.offer(action + " " + x + " " + y);
+        StringBuilder sb = new StringBuilder("{\"action\":\"touch\",\"kind\":\"")
+                .append(kind).append("\",\"index\":").append(index)
+                .append(",\"pointers\":[");
+        for (int i = 0; i < pointers.size(); i++) {
+            int[] p = pointers.get(i);
+            if (i > 0) sb.append(',');
+            sb.append('[').append(p[0]).append(',').append(p[1])
+                    .append(',').append(p[2]).append(']');
+        }
+        sb.append("]}");
+        touchQueue.offer(sb.toString());
     }
 
     private void startInputClient() {
@@ -158,11 +170,7 @@ public class MonitorActivity extends Activity {
                 try {
                     String cmd = touchQueue.poll(250, TimeUnit.MILLISECONDS);
                     if (cmd == null) continue;
-                    String[] p = cmd.split("\\s+");
-                    if (p.length < 3) continue;
-                    String json = "{\"action\":\"" + p[0] + "\",\"x\":"
-                            + p[1] + ",\"y\":" + p[2] + "}";
-                    command(json);
+                    command(cmd);
                 } catch (Throwable t) {
                     try { Thread.sleep(50); } catch (Throwable ignored) {}
                 }
@@ -332,18 +340,28 @@ public class MonitorActivity extends Activity {
             if (scale <= 0) return true;
             float ox = (v.getWidth() - width * scale) / 2f;
             float oy = (v.getHeight() - height * scale) / 2f;
-            int x = (int) ((event.getX() - ox) / scale);
-            int y = (int) ((event.getY() - oy) / scale);
-            if (x < 0) x = 0; if (x >= width) x = width - 1;
-            if (y < 0) y = 0; if (y >= height) y = height - 1;
+            List<int[]> pointers = new ArrayList<>();
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                int px = (int) ((event.getX(i) - ox) / scale);
+                int py = (int) ((event.getY(i) - oy) / scale);
+                if (px < 0) px = 0; if (px >= width) px = width - 1;
+                if (py < 0) py = 0; if (py >= height) py = height - 1;
+                pointers.add(new int[]{event.getPointerId(i), px, py});
+            }
             int action = event.getActionMasked();
+            int index = event.getActionIndex();
             if (action == MotionEvent.ACTION_DOWN) {
-                down[0] = x; down[1] = y;
-                enqueueTouch("down", x, y);
+                enqueueTouch("down", index, pointers);
+            } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                enqueueTouch("pointer_down", index, pointers);
             } else if (action == MotionEvent.ACTION_MOVE) {
-                enqueueTouch("move", x, y);
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                enqueueTouch("up", x, y);
+                enqueueTouch("move", index, pointers);
+            } else if (action == MotionEvent.ACTION_POINTER_UP) {
+                enqueueTouch("pointer_up", index, pointers);
+            } else if (action == MotionEvent.ACTION_UP) {
+                enqueueTouch("up", index, pointers);
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                enqueueTouch("cancel", index, pointers);
             }
             return true;
         });
