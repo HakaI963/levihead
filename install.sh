@@ -115,6 +115,15 @@ if [ "${LEVIHEAD_SKIP_ANDROID:-0}" != "1" ] && [ -d /proc/1/root ] && command -v
         rm -rf "$M/LeviControl"; mkdir -p "$M/LeviControl/config"
         unzip -o -q /data/local/tmp/LeviControl.levipack -d /data/local/tmp/levihead-install
         cp -r /data/local/tmp/levihead-install/LeviControl/. "$M/LeviControl"/
+        # Physically quarantine every other pack; never auto-enable them.
+        mkdir -p "${M}_disabled"
+        for d in "$M"/*; do
+          [ -d "$d" ] || continue
+          n=$(basename "$d")
+          [ "$n" = "LeviControl" ] && continue
+          rm -rf "${M}_disabled/$n"
+          mv "$d" "${M}_disabled/$n" 2>/dev/null || true
+        done
         printf "[{\"name\":\"LeviControl\",\"enabled\":true,\"order\":0}]\n" > "$M/mods_config.json"
         am start-foreground-service -n dev.levihead.terminal/.HeadlessService >/dev/null 2>&1 || true
       ' || echo "    LeviControl mod install skipped"
