@@ -1,0 +1,11 @@
+{
+  "mcp": {
+    "servers": {
+      "levihead": {
+        "type": "local",
+        "command": ["python3", "/ABSOLUTE/PATH/TO/levihead/levihead/mcp_server.py"],
+        "enabled": true
+      }
+    }
+  }
+}

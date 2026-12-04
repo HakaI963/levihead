@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.log
+data/
+out/
+build/
+build_classes/
+build_dex/
+.venv/
+*.idsig

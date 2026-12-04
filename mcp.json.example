@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "levihead": {
+      "command": "python3",
+      "args": ["/ABSOLUTE/PATH/TO/levihead/levihead/mcp_server.py"]
+    }
+  }
+}

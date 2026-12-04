@@ -1,0 +1,3 @@
+# Core MCP/control uses the Python standard library only.
+# The terminal live view (TUI) needs Pillow.
+pillow>=10.0

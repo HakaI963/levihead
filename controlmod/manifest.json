@@ -1,0 +1,1 @@
+{"type":"preload-native","name":"LeviControl","author":"levihead","version":"2.0.0","entry":"liblevicontrol.so","minecraft_versions":["1.26.*","1.26.6*"],"overwrite_files":[],"overwrite_folders":[]}
