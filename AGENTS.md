@@ -26,12 +26,17 @@ image-coordinate tapping for gameplay.
 
 Start with:
 
-1. `levihead_status` — confirm display, game, and `mods_enabled == ["LeviControl"]`.
+1. `levihead_status` — confirm display/game and review `mods_enabled`
+   (LeviControl plus any explicitly added mods).
 2. `levihead_world_list` — pick a world name (test world: `My World`).
-3. `levihead_world_enter` `{"name":"My World"}` — this cold-starts the game
-   with Minecraft's own connect URI. Wait for `ingame: true`.
-4. `levihead_frame` or `levihead_screenshot` — verify the real game frame.
-5. Control with `levihead_give`, `levihead_tp`, `levihead_gamemode`,
+3. If adding a mod: `levihead_mod_add`, then `levihead_mods_list` and confirm
+   `enabled: true`. Call `levihead_world_enter` with
+   `{"name":"My World","require_mods":["<id>"]}` — preflight aborts before
+   launch if the mod is missing/disabled. Never omit `require_mods` after an add.
+4. Otherwise: `levihead_world_enter` `{"name":"My World"}` — this cold-starts
+   the game with Minecraft's own connect URI. Wait for `ingame: true`.
+5. `levihead_frame` or `levihead_screenshot` — verify the real game frame.
+6. Control with `levihead_give`, `levihead_tp`, `levihead_gamemode`,
    `levihead_time`, `levihead_weather`, `levihead_attack`, `levihead_jump`,
    `levihead_look`.
 
@@ -49,12 +54,26 @@ and read `levihead_logs` before trying again. Never leave all mods enabled.
 
 ## Mod policy (important)
 
-Only `LeviControl` is enabled automatically. Do **not** call the launcher in a
-way that re-enables every installed mod. If extra mods appear enabled:
+Only `LeviControl` is enabled by default, but it is **not** the only allowed
+mod. `levihead_mod_add` enables an added pack by default; `enforce_mods()` and
+`world_enter` preserve explicitly enabled mods. `doctor` no longer treats
+add-ons as errors.
 
-- call `levihead_mods_enforce` (defaults to `only=["LeviControl"]`,
-  `quarantine=true`), or
-- call `levihead_fix`, which quarantines the rest before launch.
+Never launch after adding a mod without checking it:
+1. `levihead_mod_add` (enabled by default) or `levihead_mod_enable`.
+2. `levihead_mods_list` — confirm `enabled: true` and note the id.
+3. `levihead_world_enter {"name":"...","require_mods":["<id>"]}`.
+
+If preflight returns `mod preflight failed; game not launched`, fix the
+add/enable; do not retry `world_enter` without `require_mods`.
+
+## LeviControl
+
+LeviControl is the native Preloader bridge (exact 1.26.66.1 ScreenController
+tick / HUD update hooks, `127.0.0.1:27404`), not a content mod. It supplies the
+HUD/tick readiness used by `world_enter`, native state/commands, and doctor.
+Keep it enabled. To reset all add-ons to the bridge only:
+`levihead_mods_enforce {"only":["LeviControl"],"quarantine":true}`.
 
 ## Unified app
 

@@ -32,7 +32,8 @@ The installer:
 2. installs the `levihead` skill and agent context,
 3. registers the `levihead` MCP server with OpenCode,
 4. on a rooted Android chroot, installs the display APK and the LeviControl
-   mod (and writes `mods_config.json` with **only LeviControl enabled**).
+   bridge mod (writes only LeviControl enabled as the safe default; add your
+   content mods afterwards with `levihead_mod_add`).
 
 ### APK
 
@@ -135,14 +136,21 @@ move + look is supported.
 
 ```text
 levihead_mod_pack {"source":"/path/src","name":"MyMod","entry":"libmymod.so"}
-levihead_mod_add {"path":"...levipack","enable":false}
-levihead_world_enter {"name":"My World","retries":3}
+levihead_mod_add {"path":"...levipack","enable":true}
+levihead_mods_list
+levihead_world_enter {"name":"My World","require_mods":["<id>"],"retries":3}
 ```
 
 `levihead_mod_add` accepts a host file, `/sdcard/...`, `/data/...`,
 `/root/...`, a directory (pack or source), or an `http(s)://` URL. It stages
-the pack through the device chroot, validates it, installs it disabled, and
-only enables it when `enable=true`.
+the pack through the device chroot, validates it, installs it, and enables it
+by default (`enable=false` to stage it disabled). Use
+`levihead_mod_enable {"id":"..."}` if a pack is installed but disabled.
+
+**Preflight:** `levihead_world_enter` runs before force-stopping the game. Pass
+`"require_mods":["<id>"]`; if the mod is missing/quarantined/disabled it returns
+an error and **the game is not launched**. Always check `levihead_mods_list`
+first.
 
 If the game crashes or the retry loop fails:
 
@@ -152,8 +160,20 @@ levihead_mods_enforce {"only":["LeviControl"],"quarantine":true}
 levihead_world_enter {"name":"My World","retries":3}
 ```
 
-Only **LeviControl** is auto-enabled. The installer and the app's config sync
-never turn every installed pack on.
+Only **LeviControl** is enabled by default, and it is **not** the only allowed
+mod. Explicitly enabled add-ons are preserved by `enforce_mods()` and
+`world_enter`; `doctor` no longer flags them. The installer/config sync never
+turns every installed pack on.
+
+## What LeviControl does
+
+LeviControl is the native **control bridge**, not content. It hooks exact
+1.26.66.1 RVAs (`ScreenController::tick` `0xa899784`, HUD update `0xa91fa70`),
+publishes `scr`/`hud`/live `this` on `127.0.0.1:27404`, and supplies the
+HUD/tick readiness used by `world_enter`, `levihead_native_state`,
+`levihead_native`, and `doctor`. Keep it enabled. It is the default enabled
+mod, not a restriction on add-ons. Reset to bridge-only with
+`levihead_mods_enforce {"only":["LeviControl"],"quarantine":true}`.
 
 ## Architecture
 
@@ -188,9 +208,16 @@ Key paths:
 - Touch: shell-UID single- and multi-touch MotionEvent injection; a two-pointer
   gesture changes the game frame.
 - Screenshot: app-frame capture with no `screencap`.
-- MCP: initialize, tools/list (33), status, doctor, logs (logcat + native
-  hook log), root, frame, direct mod add/uninstall.
-- Mods: only LeviControl enabled; others quarantined.
+- MCP: initialize, tools/list (35), status, doctor, logs (logcat + native
+  hook log), root, frame, direct mod add/enable/disable/uninstall.
+- WayTooManyBlocks 1.4.0-r17-walldiag: added from
+  `/storage/emulated/0/Download/...levipack`, enabled, launched with
+  `require_mods`, and verified active in logcat (`12/12` hooks, assets
+  assembled, `onNewWorld`); game PID stayed alive.
+- Mod preflight: a missing `require_mods` entry aborts before force-stop; the
+  running game PID/display stays unchanged.
+- Mods: LeviControl + explicitly added WayTooManyBlocks enabled; other old
+  packs quarantined.
 
 ## Limitations
 

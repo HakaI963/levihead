@@ -111,15 +111,23 @@ class LauncherShell:
 
     def enforce_mods(self, only: list[str] | None = None,
                      quarantine: bool = False) -> dict[str, Any]:
-        """Make exactly ``only`` (default: LeviControl) the enabled mods.
+        """Apply the enabled-mod policy without erasing explicit additions.
 
-        ``quarantine`` additionally moves every other mod out of the loader's
-        mods directory into ``mods_disabled``.  Use it when the launcher keeps
-        rewriting mods_config.json and re-enabling everything on its own.
+        ``only=None`` preserves every mod explicitly enabled in
+        ``mods_config.json`` and always keeps LeviControl.  ``only=[...]`` is an
+        explicit reset to exactly that set.  ``quarantine`` moves only disabled
+        packs out of the loader directory.
         """
-        allowed = set(only if only is not None else AUTO_ENABLE)
-        mods = self._discover_mod_ids()
         entries = self.read_config()
+        mods = self._discover_mod_ids()
+        if only is None:
+            allowed = {e.get("name") for e in entries
+                       if isinstance(e, dict) and e.get("enabled")}
+            allowed |= (set(AUTO_ENABLE) & set(mods))
+            if not allowed:
+                allowed = set(AUTO_ENABLE) & set(mods)
+        else:
+            allowed = set(only)
         by_name = {e.get("name"): e for e in entries if isinstance(e, dict)}
         result: list[dict[str, Any]] = []
         for i, mod_id in enumerate(mods):
@@ -304,9 +312,9 @@ class LauncherShell:
             raise CommandError(f"mod path not found: {raw}")
         return str(p)
 
-    def mod_add(self, path: str, enable: bool = False,
+    def mod_add(self, path: str, enable: bool = True,
                 force: bool = True) -> dict[str, Any]:
-        """Direct mod add from any path/URL; installed disabled by default."""
+        """Direct mod add from any path/URL; enabled by default."""
         result = self.mod_install(path, force=force, enable=enable)
         result["added"] = True
         return result
@@ -417,7 +425,9 @@ class LauncherShell:
                 entry["enabled"] = bool(enabled)
                 found = True
         if not found:
-            raise CommandError(f"mod {mod_id!r} not found in config")
+            where = "quarantined" if mod_id in self.disabled_mods() else "not installed"
+            raise CommandError(
+                f"mod {mod_id!r} {where}; call levihead_mod_add/restore first")
         self.write_config(entries)
         self.log(f"mod {mod_id} {'enabled' if enabled else 'disabled'}")
         return {"id": mod_id, "enabled": bool(enabled)}
@@ -496,9 +506,44 @@ class LauncherShell:
         return {"ok": True, "path": path, "keys": want}
 
 
+
+    def preflight_mods(self, require: list[str] | None = None) -> dict[str, Any]:
+        """Fail before touching the game if the requested mod is not loaded.
+
+        This is the 'never launch without the mod' guard.  Required entries may
+        be mod directory ids or manifest display names.
+        """
+        mods = self.mod_list()
+        by_id = {m["id"]: m for m in mods}
+        by_name = {str(m.get("name", "")).lower(): m for m in mods}
+        quarantined = self.disabled_mods()
+        problems: list[str] = []
+        for req in (require or []):
+            m = by_id.get(str(req)) or by_name.get(str(req).lower())
+            if not m:
+                why = "quarantined" if str(req) in quarantined else "not installed"
+                problems.append(f"{req}: {why}")
+            elif not m.get("enabled"):
+                problems.append(f"{m['id']}: disabled")
+            elif m.get("error"):
+                problems.append(f"{m['id']}: {m['error']}")
+        for m in mods:
+            if m.get("enabled") and m.get("error"):
+                problems.append(f"{m['id']}: {m['error']}")
+        if problems:
+            raise CommandError(
+                "mod preflight failed; game not launched: " + "; ".join(problems)
+                + ". Call levihead_mods_list and levihead_mod_add "
+                  "(enable=true), then retry.")
+        return {"ok": True, "enabled": sorted(m["id"] for m in mods if m.get("enabled")),
+                "require": list(require or []),
+                "quarantined": quarantined}
+
     def _world_load_once(self, name: str, restart: bool = True,
-                         wait: bool = True, quarantine: bool = True,
-                         timeout: int = 75, performance: bool = True) -> dict[str, Any]:
+                         wait: bool = True, quarantine: bool = False,
+                         timeout: int = 75, performance: bool = True,
+                         require_mods: list[str] | None = None) -> dict[str, Any]:
+        self.preflight_mods(require_mods)
         self.enforce_mods(quarantine=quarantine)
         if restart:
             self.device.sh("am force-stop org.levimc.launcher 2>/dev/null",
@@ -523,16 +568,18 @@ class LauncherShell:
         return result
 
     def world_load(self, name: str, restart: bool = True,
-                   wait: bool = True, quarantine: bool = True,
+                   wait: bool = True, quarantine: bool = False,
                    timeout: int = 75, retries: int = 3,
-                   performance: bool = True) -> dict[str, Any]:
+                   performance: bool = True,
+                   require_mods: list[str] | None = None) -> dict[str, Any]:
         """Cold-start a world, retrying the whole launch if the game crashes."""
         attempts: list[dict[str, Any]] = []
         last: dict[str, Any] = {}
         for attempt in range(1, max(1, int(retries)) + 1):
             last = self._world_load_once(name, restart=restart, wait=wait,
                                          quarantine=quarantine, timeout=timeout,
-                                         performance=performance)
+                                         performance=performance,
+                                         require_mods=require_mods)
             last["attempt"] = attempt
             attempts.append({"attempt": attempt, "ingame": last.get("ingame"),
                              "top": last.get("top_activity"),
@@ -712,9 +759,8 @@ class LauncherShell:
             issues.append("HUD hook has not fired (world not fully loaded)")
         if not game_pid:
             issues.append("Minecraft is not running")
-        extra = [m for m in enabled if m not in AUTO_ENABLE]
-        if extra:
-            issues.append("extra mods enabled: " + ", ".join(extra))
+        # Explicitly enabled add-on mods are valid; only broken/missing mods
+        # are issues.  LeviControl is the default, not the only allowed mod.
         if frame_info.get("age_s") is not None and frame_info["age_s"] > 5:
             issues.append("live frame is stale")
         return {
@@ -831,7 +877,7 @@ class LauncherShell:
                 return self.mod_enable(args[0], sub == "enable")
             if sub in ("add", "direct"):
                 return self.mod_add(str(opts.get("path") or args[0]),
-                                    bool(opts.get("enable", False)),
+                                    bool(opts.get("enable", True)),
                                     bool(opts.get("force", True)))
             if sub == "pack":
                 return self.mod_pack(

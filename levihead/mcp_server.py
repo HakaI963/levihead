@@ -88,6 +88,7 @@ class McpServer:
             timeout=int(a.get("timeout", 75)),
             retries=int(a.get("retries", 3)),
             performance=bool(a.get("performance", True)),
+            require_mods=a.get("require_mods"),
         )
 
     def _screenshot(self, a: dict[str, Any]) -> Any:
@@ -115,7 +116,7 @@ class McpServer:
 
     def _mod_add(self, a: dict[str, Any]) -> Any:
         return self.shell.mod_add(str(a["path"]),
-                                  bool(a.get("enable", False)),
+                                  bool(a.get("enable", True)),
                                   bool(a.get("force", True)))
 
     def _mod_pack(self, a: dict[str, Any]) -> Any:
@@ -123,6 +124,13 @@ class McpServer:
             str(a["source"]), a.get("name"), str(a.get("version", "1.0.0")),
             a.get("entry"), a.get("out"))
 
+
+
+    def _mod_enable(self, a: dict[str, Any]) -> Any:
+        return self.shell.mod_enable(str(a["id"]), bool(a.get("enabled", True)))
+
+    def _mod_disable(self, a: dict[str, Any]) -> Any:
+        return self.shell.mod_enable(str(a["id"]), False)
 
     def _mod_uninstall(self, a: dict[str, Any]) -> Any:
         return {"uninstalled": self.shell.mod_uninstall(str(a["id"]))}
@@ -211,24 +219,30 @@ class McpServer:
                  "Cold-start the real game into a world using Minecraft's localWorld URI. "
                  "This is the reliable world-entry path; wait=true returns once HUD ticks.",
                  {"name": s, "restart": b, "wait": b, "quarantine": b,
-                  "timeout": i, "retries": i, "performance": b}, ["name"]),
+                  "timeout": i, "retries": i, "performance": b,
+                  "require_mods": {"type": "array", "items": s}}, ["name"]),
             tool("levihead_screenshot", "Take an app-side screenshot from the live frame pipeline; works while the game is in the background. No Android screencap.",
                  {"path": s, "fresh": b}),
             tool("levihead_frame", "Copy the engine's current app-side frame (background-safe, no Android screencap).",
                  {"path": s}),
             tool("levihead_mods_list", "List installed mods, enabled flags, and quarantined mods."),
             tool("levihead_mods_enforce",
-                 "Enable only the listed mods (default LeviControl) and quarantine the rest.",
+                 "Apply the enabled-mod policy. With no 'only', preserve explicitly "
+                 "enabled mods and always keep LeviControl; with 'only', reset to exactly that set.",
                  {"only": {"type": "array", "items": s}, "quarantine": b}),
             tool("levihead_mod_install", "Install a .levipack; disabled unless enable=true.",
                  {"path": s, "force": b, "enable": b}, ["path"]),
+            tool("levihead_mod_enable", "Enable an installed mod by its root directory id.",
+                 {"id": s, "enabled": b}, ["id"]),
+            tool("levihead_mod_disable", "Disable an installed mod by its root directory id.",
+                 {"id": s}, ["id"]),
             tool("levihead_mod_uninstall", "Remove an installed mod by its root directory name.",
                  {"id": s}, ["id"]),
             tool("levihead_mod_restore", "Restore a quarantined mod and optionally enable it.",
                  {"id": s, "enable": b}, ["id"]),
             tool("levihead_mod_add",
                  "Direct mod add from any host/device/root path, a directory, or an http(s) URL. "
-                 "Installs disabled unless enable=true.",
+                 "Enabled by default; set enable=false to stage it disabled.",
                  {"path": s, "enable": b, "force": b}, ["path"]),
             tool("levihead_mod_pack",
                  "Build a .levipack (preload-native) from a source directory. "
@@ -280,6 +294,8 @@ class McpServer:
             "levihead_mods_enforce": self._mods_enforce,
             "levihead_mod_install": self._mod_install,
             "levihead_mod_add": self._mod_add,
+            "levihead_mod_enable": self._mod_enable,
+            "levihead_mod_disable": self._mod_disable,
             "levihead_mod_uninstall": self._mod_uninstall,
             "levihead_mod_restore": self._mod_restore,
             "levihead_mod_pack": self._mod_pack,

@@ -47,6 +47,8 @@ web remake, and not a substitute engine. The phone screen stays usable.
 | `levihead_mods_list` | installed/enabled/quarantined mods |
 | `levihead_mods_enforce` | enable only LeviControl (or `only`) |
 | `levihead_mod_add` | direct add from any host/device/root path, dir, or URL |
+| `levihead_mod_enable` | enable an installed mod: `{id}` |
+| `levihead_mod_disable` | disable an installed mod: `{id}` |
 | `levihead_mod_uninstall` | remove an installed mod |
 | `levihead_mod_pack` | build a `.levipack` from a source directory |
 | `levihead_mod_install` | install a `.levipack`; disabled unless `enable=true` |

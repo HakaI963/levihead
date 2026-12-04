@@ -56,6 +56,7 @@ def main() -> int:
         required = {"levihead_status", "levihead_doctor", "levihead_world_enter",
                     "levihead_screenshot", "levihead_mods_enforce",
                     "levihead_mod_pack", "levihead_mod_add",
+                    "levihead_mod_enable", "levihead_mod_disable",
                     "levihead_mod_uninstall", "levihead_root", "levihead_logs"}
         missing = required - {t["name"] for t in tools}
         if missing:
