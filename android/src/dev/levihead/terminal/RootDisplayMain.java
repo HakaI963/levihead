@@ -81,6 +81,13 @@ public class RootDisplayMain {
         } catch (Throwable ignored) {}
     }
 
+    private static void log_command(String text) {
+        try (FileWriter w = new FileWriter(
+                "/data/user/0/dev.levihead.terminal/files/command_log.txt", true)) {
+            w.write(text + "\n");
+        } catch (Throwable ignored) {}
+    }
+
     private static void logmsg(String text) {
         try (FileWriter f = new FileWriter(new File(filesDir, "debug.log"), true)) {
             f.write(text + "\n");
@@ -797,6 +804,7 @@ public class RootDisplayMain {
                                 new InputStreamReader(client.getInputStream()));
                         String line = in.readLine();
                         if (line == null) continue;
+                        log_command(line);
                         String response;
                         try { response = process(new JSONObject(line)); }
                         catch (Throwable t) { response = new JSONObject().put("ok", false)
@@ -816,6 +824,7 @@ public class RootDisplayMain {
                                     new InputStreamReader(client.getInputStream()));
                             String line = in.readLine();
                             if (line == null) continue;
+                            log_command(line);
                             String response;
                             try { response = process(new JSONObject(line)); }
                             catch (Throwable t) { response = "{\"ok\":false,\"code\":\"BAD_REQUEST\"}"; }
@@ -830,6 +839,7 @@ public class RootDisplayMain {
             BufferedReader stdin = new BufferedReader(new InputStreamReader(System.in));
             String line;
             while ((line = stdin.readLine()) != null) {
+                log_command(line);
                 JSONObject request;
                 try { request = new JSONObject(line); }
                 catch (Exception e) { reply(new JSONObject().put("ok", false)
