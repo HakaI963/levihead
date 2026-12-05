@@ -29,7 +29,25 @@
 #include <vector>
 
 #include "offsets_generated.h"
+
+/* Verified in /home/flux/wtmb_slabs_research (1.26.66.1, FDE starts checked).
+ * Resolved by build ID and already used successfully by the WTMB native mod. */
+#define FORGE_REGISTER_BLOCK_RVA 0x989f0c0
+#define FORGE_REGISTER_ITEM_RVA  0x1039d434
+#define FORGE_BLOCK_LOOKUP_RVA   0x10cda124
+#define FORGE_STR_CTOR_RVA       0x135d4c30
+#define FORGE_ITEM_GET_BLOCK_RVA 0x1091a57c
+#define FORGE_GRAPHICS_RVA       0xaa39d88
 #include "quickjs/quickjs.h"
+
+extern "C" {
+extern uintptr_t gCapBlock, gCapItem, gCapGraphics;
+extern void *gOrigCapBlock, *gOrigCapItem, *gOrigCapGraphics, *gOrigCapLookup;
+extern void cap_regblock(), cap_regitem(), cap_graphics(), cap_blocklookup();
+}
+
+uintptr_t gCapBlock = 0, gCapItem = 0, gCapGraphics = 0, gCapLookup = 0;
+void *gOrigCapBlock = nullptr, *gOrigCapItem = nullptr, *gOrigCapGraphics = nullptr, *gOrigCapLookup = nullptr;
 
 static uintptr_t gBase = 0;
 static uintptr_t gSelfBase = 0;
@@ -37,6 +55,7 @@ static void *gOrigTick = nullptr, *gOrigHud = nullptr;
 static std::atomic<uint64_t> gTickHits{0}, gHudHits{0}, gCmds{0};
 static std::atomic<uintptr_t> gTickThis{0}, gHudThis{0};
 static std::atomic<uintptr_t> gTickVptr{0}, gHudVptr{0};
+static std::atomic<uintptr_t> gBlockReg{0}, gItemReg{0}, gGraphicsMgr{0};
 static std::atomic<bool> gRunning{true}, gHooksInstalled{false};
 
 struct Pending {
@@ -741,17 +760,207 @@ static void cmd_look(const std::string &cmd) {
     gReply = engine_rpc(b);
 }
 
+/* Live registry lookups — verified WTMB 1.26.66.1 signatures. */
+struct WeakPtrRaw { void *counter; void *reserved; };
+static bool lib_data_ptr(uintptr_t v) {
+    return v && in_maps(v, 8, "r", "mc");
+}
+static void *lookup_block(const char *name) {
+    void *reg = (void *)gCapLookup;
+    if (!reg || !gBase) return nullptr;
+    alignas(16) unsigned char sbuf[64] = {0}, hsbuf[64] = {0};
+    using MakeStr = void (*)(void *, const char *, size_t);
+    using HashCtor = void (*)(void *, const void *);
+    ((MakeStr)(gBase + 0x135d4c30))((void *)sbuf, name, strlen(name));
+    ((HashCtor)(gBase + 0x134ef2c4))((void *)hsbuf, (void *)sbuf);
+    using LookupBlock = void *(*)(void *, void *, int, int, int);
+    return ((LookupBlock)(gBase + FORGE_BLOCK_LOOKUP_RVA))(
+        reg, (void *)hsbuf, 0, 0, 0);
+}
+static void *lookup_item(const char *name, int *out_id) {
+    void *reg = (void *)gCapItem;
+    if (!reg || !gBase) return nullptr;
+    int id = 0;
+    using GetItem = WeakPtrRaw (*)(void *, int *, void *, const char *, size_t);
+    WeakPtrRaw wp = ((GetItem)(gBase + FORGE_REGISTER_ITEM_RVA))(
+        reg, &id, nullptr, name, strlen(name));
+    void *item = wp.counter ? *(void **)wp.counter : nullptr;
+    if (!lib_data_ptr((uintptr_t)item)) return nullptr;
+    if (out_id) *out_id = id;
+    return item;
+}
+static std::string hexdump(void *p, size_t n) {
+    if (!p || !in_maps((uintptr_t)p, n, "r", nullptr)) return "";
+    std::string out;
+    char b[8];
+    unsigned char *q = (unsigned char *)p;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(b, sizeof(b), "%02x", q[i]);
+        out += b;
+    }
+    return out;
+}
+static void *item_block(void *item) {
+    if (!item || !gBase) return nullptr;
+    void *b = ((void *(*)(void *))(gBase + FORGE_ITEM_GET_BLOCK_RVA))(item);
+    return lib_data_ptr((uintptr_t)b) ? b : nullptr;
+}
+static void cmd_inspect_live(const std::string &cmd, const char *kind) {
+    char name[256] = {0};
+    if (sscanf(cmd.c_str(), "%*s %255s", name) != 1) {
+        gReply = "{\"ok\":false,\"error\":\"usage: inspect NAME\"}"; return;
+    }
+    if (!strcmp(kind, "block")) {
+        void *blk = lookup_block(name);
+        if (!blk) { gReply = "{\"ok\":false,\"error\":\"live BlockTypeRegistry lookup failed\","
+                             "\"block_reg\":\"0x" + std::to_string((unsigned long long)gBlockReg.load()) + "\"}";
+                    // decimal fallback replaced below by hex formatter
+                    char b[256]; snprintf(b, sizeof(b),
+                        "{\"ok\":false,\"error\":\"live BlockTypeRegistry lookup failed\","
+                        "\"block_reg\":\"0x%llx\"}", (unsigned long long)gBlockReg.load());
+                    gReply = b; return; }
+        uintptr_t v = *(uintptr_t *)blk;
+        uint16_t id = 0; memcpy(&id, (char *)blk + 0x14e, 2);
+        uintptr_t loot = 0; memcpy(&loot, (char *)blk + 0x2e0, 8);
+        char b[1024];
+        snprintf(b, sizeof(b),
+            "{\"ok\":true,\"kind\":\"BlockLegacy\",\"name\":\"%s\","
+            "\"ptr\":\"0x%llx\",\"vptr\":\"0x%llx\",\"vtable_rva\":\"0x%llx\","
+            "\"block_id\":%u,\"loot_ptr\":\"0x%llx\",\"hex\":\"%s\"}",
+            name, (unsigned long long)blk, (unsigned long long)v,
+            (unsigned long long)(v - gBase), (unsigned)id,
+            (unsigned long long)loot, hexdump(blk, 64).c_str());
+        gReply = b; return;
+    }
+    if (!strcmp(kind, "item")) {
+        int id = -1;
+        void *item = lookup_item(name, &id);
+        if (!item) { gReply = "{\"ok\":false,\"error\":\"live ItemRegistry lookup failed\"}"; return; }
+        void *blk = item_block(item);
+        uintptr_t v = *(uintptr_t *)item;
+        char b[1024];
+        snprintf(b, sizeof(b),
+            "{\"ok\":true,\"kind\":\"Item\",\"name\":\"%s\","
+            "\"ptr\":\"0x%llx\",\"vptr\":\"0x%llx\",\"vtable_rva\":\"0x%llx\","
+            "\"item_id\":%d,\"block_ptr\":\"0x%llx\",\"hex\":\"%s\"}",
+            name, (unsigned long long)item, (unsigned long long)v,
+            (unsigned long long)(v - gBase), id,
+            (unsigned long long)blk, hexdump(item, 96).c_str());
+        gReply = b; return;
+    }
+    if (!strcmp(kind, "graphics")) {
+        void *blk = lookup_block(name);
+        uint16_t id = 0;
+        if (blk) memcpy(&id, (char *)blk + 0x14e, 2);
+        void *rec = nullptr;
+        if (gBase) {
+            alignas(16) unsigned char sbuf[64] = {0}, hsbuf[64] = {0};
+            using MakeStr = void (*)(void *, const char *, size_t);
+            using HashCtor = void (*)(void *, const void *);
+            using GetGraphics = void *(*)(void *, int);
+            ((MakeStr)(gBase + 0x135d4c30))((void *)sbuf, name, strlen(name));
+            ((HashCtor)(gBase + 0x134ef2c4))((void *)hsbuf, (void *)sbuf);
+            rec = ((GetGraphics)(gBase + 0xab059dc))((void *)hsbuf, 0);
+            if (!lib_data_ptr((uintptr_t)rec) &&
+                !in_maps((uintptr_t)rec, 8, "r", nullptr)) rec = nullptr;
+        }
+        char b[1024];
+        snprintf(b, sizeof(b),
+            "{\"ok\":true,\"kind\":\"BlockGraphics\",\"name\":\"%s\","
+            "\"graphics_mgr\":\"0x%llx\",\"block_id\":%u,"
+            "\"record\":\"0x%llx\",\"mblock_shape\":\"0x%llx\",\"hex\":\"%s\"}",
+            name, (unsigned long long)gGraphicsMgr.load(), (unsigned)id,
+            (unsigned long long)rec,
+            rec && in_maps((uintptr_t)rec, 8, "r", nullptr) ?
+                (unsigned long long)(*(uintptr_t *)((char *)rec + 0x10)) : 0,
+            rec && in_maps((uintptr_t)rec, 64, "r", nullptr) ?
+                hexdump(rec, 64).c_str() : "");
+        gReply = b; return;
+    }
+    gReply = "{\"ok\":false,\"error\":\"unknown inspector\"}";
+}
+static void cmd_diff_structs(const std::string &cmd) {
+    unsigned long long pa, pb, pc; int len = 64;
+    if (sscanf(cmd.c_str(), "diff_structs %llx %llx %llx %d",
+               &pa, &pb, &pc, &len) < 3) {
+        gReply = "{\"ok\":false,\"error\":\"usage: diff_structs A B C [len]\"}"; return;
+    }
+    if (len <= 0 || len > 4096) len = 64;
+    if (!in_maps((uintptr_t)pa, len, "r", nullptr) ||
+        !in_maps((uintptr_t)pb, len, "r", nullptr) ||
+        !in_maps((uintptr_t)pc, len, "r", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"unreadable VMA\"}"; return;
+    }
+    std::string out = "{\"ok\":true,\"len\":" + std::to_string(len) + ",\"diffs\":[";
+    unsigned char *A = (unsigned char *)pa, *B = (unsigned char *)pb, *C = (unsigned char *)pc;
+    bool first = true;
+    for (int i = 0; i < len; i++) {
+        if (C[i] == B[i] && A[i] != B[i]) {
+            if (!first) out += ',';
+            char b[64]; snprintf(b, sizeof(b),
+                "{\"off\":%d,\"a\":%u,\"b\":%u,\"c\":%u}", i, A[i], B[i], C[i]);
+            out += b; first = false;
+        }
+    }
+    out += "]}"; gReply = out;
+}
+
+static void cmd_lookup_probe(const std::string &cmd) {
+    char name[256] = {0};
+    if (sscanf(cmd.c_str(), "lookup_probe %255s", name) != 1) {
+        gReply = "{\"ok\":false,\"error\":\"usage: lookup_probe NAME\"}"; return;
+    }
+    void *reg = (void *)gCapLookup;
+    using BL1 = void *(*)(void *, const char *, int, int);
+    using BL2 = void *(*)(void *, void *, int, int, int);
+    void *r1 = reg && gBase ? ((BL1)(gBase + FORGE_BLOCK_LOOKUP_RVA))(reg, name, 0, 0) : nullptr;
+    alignas(16) unsigned char sbuf[64] = {0}, hsbuf[64] = {0};
+    using MakeStr = void (*)(void *, const char *, size_t);
+    using HashCtor = void (*)(void *, const void *);
+    using HashGetStr = void *(*)(void *);
+    if (gBase) {
+        ((MakeStr)(gBase + 0x135d4c30))((void *)sbuf, name, strlen(name));
+        ((HashCtor)(gBase + 0x134ef2c4))((void *)hsbuf, (void *)sbuf);
+    }
+    void *hs = gBase ? ((HashGetStr)(gBase + 0x134ef5bc))((void *)hsbuf) : nullptr;
+    void *r2 = reg && gBase ? ((BL2)(gBase + FORGE_BLOCK_LOOKUP_RVA))(reg, hsbuf, 0,0,0) : nullptr;
+    void *r3 = reg && gBase && hs ? ((BL2)(gBase + FORGE_BLOCK_LOOKUP_RVA))(reg, hs, 0,0,0) : nullptr;
+    char b[512];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"reg\":\"0x%llx\",\"char\":\"0x%llx\","
+        "\"hashed\":\"0x%llx\",\"inner\":\"0x%llx\",\"hs\":\"0x%llx\"}",
+        (unsigned long long)reg, (unsigned long long)r1,
+        (unsigned long long)r2, (unsigned long long)r3,
+        (unsigned long long)hs);
+    gReply = b;
+}
+
 static void handle_command(const std::string &cmd) {
+    if (cmd.rfind("discover", 0) == 0) {
+        char b[512];
+        snprintf(b, sizeof(b),
+            "{\"ok\":true,\"client_instance\":\"0x%llx\","
+            "\"block_reg\":\"0x%llx\",\"item_reg\":\"0x%llx\","
+            "\"graphics_mgr\":\"0x%llx\",\"screen_name\":\"%s\"}",
+            (unsigned long long)gHudThis.load(), (unsigned long long)gCapBlock,
+            (unsigned long long)gCapItem, (unsigned long long)gCapGraphics,
+            "active-screen");
+        gReply = b; return;
+    }
     if (cmd.rfind("state", 0) == 0) {
         char b[512];
         snprintf(b, sizeof(b),
             "{\"ok\":true,\"build_id\":\"%s\",\"base\":\"0x%llx\","
             "\"tick_hits\":%llu,\"hud_hits\":%llu,\"commands\":%llu,"
-            "\"faults\":%d,\"tick_this\":\"0x%llx\",\"hud_this\":\"0x%llx\"}",
+            "\"faults\":%d,\"tick_this\":\"0x%llx\",\"hud_this\":\"0x%llx\","
+            "\"block_reg\":\"0x%llx\",\"item_reg\":\"0x%llx\","
+            "\"graphics_mgr\":\"0x%llx\"}",
             FORGE_BUILD_ID, (unsigned long long)gBase,
             (unsigned long long)gTickHits.load(), (unsigned long long)gHudHits.load(),
             (unsigned long long)gCmds.load(), gFaultCount.load(),
-            (unsigned long long)gTickThis.load(), (unsigned long long)gHudThis.load());
+            (unsigned long long)gTickThis.load(), (unsigned long long)gHudThis.load(),
+            (unsigned long long)gCapLookup, (unsigned long long)gCapItem,
+            (unsigned long long)gCapGraphics);
         gReply = b; return;
     }
     if (cmd.rfind("faults", 0) == 0) {
@@ -794,7 +1003,15 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("mem_write ", 0) == 0) return cmd_mem_write(cmd);
     if (cmd.rfind("mem_search ", 0) == 0) return cmd_mem_search(cmd);
     if (cmd.rfind("mem_ptr_chain ", 0) == 0) return cmd_mem_ptr_chain(cmd);
-    if (cmd.rfind("inspect_block ", 0) == 0) return cmd_inspect_block(cmd);
+    if (cmd.rfind("lookup_probe ", 0) == 0) return cmd_lookup_probe(cmd);
+    if (cmd.rfind("inspect_block ", 0) == 0) {
+        cmd_inspect_live(cmd, "block");
+        if (strstr(gReply.c_str(), "\"ok\":true")) return;
+        return cmd_inspect_block(cmd);
+    }
+    if (cmd.rfind("inspect_item ", 0) == 0) return cmd_inspect_live(cmd, "item");
+    if (cmd.rfind("inspect_graphics ", 0) == 0) return cmd_inspect_live(cmd, "graphics");
+    if (cmd.rfind("diff_structs ", 0) == 0) return cmd_diff_structs(cmd);
     if (cmd.rfind("control ", 0) == 0) return cmd_control(cmd);
     if (cmd.rfind("cmd ", 0) == 0) return cmd_slash(cmd);
     if (cmd.rfind("move ", 0) == 0) return cmd_move(cmd);
@@ -890,6 +1107,34 @@ static void drain_queue() {
 }
 
 /* ---- Hooks ------------------------------------------------------------ */
+static void *gOrigRegBlock = nullptr, *gOrigRegItem = nullptr, *gOrigGraphics = nullptr;
+
+/* Capture live registries/graphics manager from real engine calls. */
+static void OnRegBlock(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
+                       uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7) {
+    gBlockReg.store((uintptr_t)a);
+    if (gOrigRegBlock)
+        ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
+                   uint64_t, uint64_t, uint64_t))gOrigRegBlock)(
+                       a, b1, b2, b3, b4, b5, b6, b7);
+}
+static void OnRegItem(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
+                      uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7) {
+    gItemReg.store((uintptr_t)a);
+    if (gOrigRegItem)
+        ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
+                   uint64_t, uint64_t, uint64_t))gOrigRegItem)(
+                       a, b1, b2, b3, b4, b5, b6, b7);
+}
+static void OnGraphics(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
+                       uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7) {
+    gGraphicsMgr.store((uintptr_t)b2); // x2 = &BlockGraphics/pipeline manager
+    if (gOrigGraphics)
+        ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
+                   uint64_t, uint64_t, uint64_t))gOrigGraphics)(
+                       a, b1, b2, b3, b4, b5, b6, b7);
+}
+
 static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
                    uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7) {
     gTickHits++;
@@ -939,6 +1184,14 @@ static void *install_hooks(void *) {
     init_crash_guard();
     int r1 = hook((void *)(gBase + FORGE_TICK_RVA), (void *)&OnTick, &gOrigTick, 200);
     int r2 = hook((void *)(gBase + FORGE_HUD_RVA), (void *)&OnHud, &gOrigHud, 200);
+    int r3 = hook((void *)(gBase + FORGE_REGISTER_BLOCK_RVA), (void *)&cap_regblock,
+                  &gOrigCapBlock, 200);
+    int r4 = hook((void *)(gBase + FORGE_REGISTER_ITEM_RVA), (void *)&cap_regitem,
+                  &gOrigCapItem, 200);
+    int r5 = hook((void *)(gBase + FORGE_GRAPHICS_RVA), (void *)&cap_graphics,
+                  &gOrigCapGraphics, 200);
+    int r6 = hook((void *)(gBase + FORGE_BLOCK_LOOKUP_RVA), (void *)&cap_blocklookup,
+                  &gOrigCapLookup, 200);
     gHooksInstalled.store(r1 == 0 && r2 == 0);
     FILE *f = fopen("/data/user/0/org.levimc.launcher/files/leviforge-host.log", "a");
     if (f) { fprintf(f, "hooks tick=%d hud=%d base=%lx build=%s\n", r1, r2,
