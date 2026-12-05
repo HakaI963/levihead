@@ -95,10 +95,10 @@ cat > "$HOME/.levihead/mcp.json" <<EOF
 EOF
 echo "==> generic MCP config: $HOME/.levihead/mcp.json"
 
-# Rooted Android side: install APK + LeviControl mod, and disable all other mods.
+# Rooted Android side: install APK + LeviForge permanent native host.
 if [ "${LEVIHEAD_SKIP_ANDROID:-0}" != "1" ] && [ -d /proc/1/root ] && command -v sudo >/dev/null 2>&1; then
   APK="$SRC_DIR/dist/LeviHead-v1.1.apk"
-  PACK="$SRC_DIR/controlmod/LeviControl-3.3.0-arm64-v8a.levipack"
+  PACK="$SRC_DIR/packs/LeviForge-2.0.0-arm64-v8a.levipack"
   if sudo -n true 2>/dev/null; then
     if [ -f "$APK" ]; then
       echo "==> installing LeviHead display APK"
@@ -108,42 +108,43 @@ if [ "${LEVIHEAD_SKIP_ANDROID:-0}" != "1" ] && [ -d /proc/1/root ] && command -v
         echo "    APK install skipped (already installed / signature mismatch)"
     fi
     if [ -f "$PACK" ]; then
-      echo "==> installing LeviControl mod (only enabled mod)"
-      sudo -n cp "$PACK" /proc/1/root/data/local/tmp/LeviControl.levipack
+      echo "==> installing LeviForge native host (only enabled mod)"
+      sudo -n cp "$PACK" /proc/1/root/data/local/tmp/LeviForge.levipack
       sudo -n chroot /proc/1/root /system/bin/sh -c '
         M=/sdcard/Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods
-        rm -rf "$M/LeviControl"; mkdir -p "$M/LeviControl/config"
-        unzip -o -q /data/local/tmp/LeviControl.levipack -d /data/local/tmp/levihead-install
-        cp -r /data/local/tmp/levihead-install/LeviControl/. "$M/LeviControl"/
+        rm -rf "$M/LeviControl" "$M/LeviForge"; mkdir -p "$M/LeviForge/config"
+        unzip -o -q /data/local/tmp/LeviForge.levipack -d /data/local/tmp/levihead-install
+        cp -r /data/local/tmp/levihead-install/LeviForge/. "$M/LeviForge"/
         # Physically quarantine every other pack; never auto-enable them.
         mkdir -p "${M}_disabled"
         for d in "$M"/*; do
           [ -d "$d" ] || continue
           n=$(basename "$d")
-          [ "$n" = "LeviControl" ] && continue
+          [ "$n" = "LeviForge" ] && continue
           rm -rf "${M}_disabled/$n"
           mv "$d" "${M}_disabled/$n" 2>/dev/null || true
         done
-        printf "[{\"name\":\"LeviControl\",\"enabled\":true,\"order\":0}]\n" > "$M/mods_config.json"
+        printf "[{\"name\":\"LeviForge\",\"enabled\":true,\"order\":0}]\n" > "$M/mods_config.json"
         am start-foreground-service -n dev.levihead.terminal/.HeadlessService >/dev/null 2>&1 || true
-      ' || echo "    LeviControl mod install skipped"
+      ' || echo "    LeviForge mod install skipped"
     fi
   fi
 fi
 
 cat <<EOF
 
-LeviHead installed.
+LeviForge installed.
 
 Try:
-  levihead --mode doctor
   levihead --mode world-enter --world "My World"
-  levihead --mode app          # live terminal view
-  levihead --mode mcp          # stdio MCP server
+  python3 "$SRC_DIR/leviforge/mcp_server.py"   # stdio forge_* MCP
+  python3 -m leviforge.preview convert my.jar out/
+  python3 -m leviforge.export export project out.levipack
 
 MCP config for any AI client:
   $(printf '%s' "$HOME/.levihead/mcp.json")
+  "$SRC_DIR/leviforge/mcp.json.example"
 
-OpenCode: the 'levihead' MCP server and 'levihead' skill were registered.
-The agent must use levihead_* tools; do not guess command formats.
+OpenCode: levihead and leviforge MCP servers/skills are installed.
+Use forge_* tools with exact schemas; verify with forge_status and screenshots.
 EOF
