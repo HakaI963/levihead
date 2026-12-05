@@ -18,7 +18,9 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <cctype>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +29,10 @@
 #include <queue>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "offsets_generated.h"
 
@@ -366,7 +372,12 @@ static bool verify_build_id() {
 
 struct Map { uintptr_t lo, hi; std::string perms, path; };
 static std::vector<Map> gMapsCache;
+/* Android 16 arm64 runs with MTE: heap pointers carry a top-byte tag
+ * (e.g. 0xb4000070320a27e0 -> real VA 0x70320a27e0). Dereferences are fine
+ * in-process (TBI), but /proc/self/maps is untagged, so normalize first. */
+static inline uintptr_t untag_addr(uintptr_t a) { return a & 0x00FFFFFFFFFFFFFFULL; }
 static bool cached_ok(uintptr_t addr, size_t len, const char *perm) {
+    addr = untag_addr(addr);
     for (auto &m : gMapsCache) {
         if (addr < m.lo || addr + len > m.hi) continue;
         if (perm && m.perms.find(perm) == std::string::npos) continue;
@@ -389,10 +400,26 @@ static std::vector<Map> read_maps() {
     fclose(f);
     return out;
 }
+/* /proc/self/maps is re-read at most every 2 s: this process has thousands of
+ * mappings and parsing them per pointer check made bulk block scans take
+ * minutes. */
+static const std::vector<Map> &maps_cached() {
+    static std::vector<Map> cache;
+    static uint64_t stamp = 0;
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (cache.empty() || now - stamp > 2000) {
+        cache = read_maps();
+        stamp = now;
+    }
+    return cache;
+}
 static bool in_maps(uintptr_t addr, size_t len, const char *perm,
                     const char *scope, const Map *m = nullptr) {
+    addr = untag_addr(addr);
     if (m) return addr >= m->lo && addr + len <= m->hi;
-    for (auto &x : read_maps()) {
+    for (auto &x : maps_cached()) {
         if (addr < x.lo || addr + len > x.hi) continue;
         if (perm && x.perms.find(perm) == std::string::npos) continue;
         if (scope && !strcmp(scope, "mc") &&
@@ -728,6 +755,219 @@ static void cmd_slash(const std::string &cmd) {
     gReply = engine_rpc("{\"action\":\"exec\",\"command\":\"" +
                         json_escape(shell) + "\"}");
 }
+/* ---- In-process world navigation (same PID, no force-stop) ------------- */
+static void touch_tap(int x, int y, int ms = 60) {
+    char b[256];
+    snprintf(b, sizeof(b),
+        "{\"action\":\"touch\",\"kind\":\"down\",\"index\":0,\"pointers\":[[0,%d,%d]]}", x, y);
+    engine_rpc(b);
+    usleep(ms * 1000);
+    snprintf(b, sizeof(b),
+        "{\"action\":\"touch\",\"kind\":\"up\",\"index\":0,\"pointers\":[[0,%d,%d]]}", x, y);
+    engine_rpc(b);
+}
+static void key_event(int code) {
+    char b[128];
+    snprintf(b, sizeof(b), "{\"action\":\"key\",\"keyCode\":%d}", code);
+    engine_rpc(b);
+}
+static std::string url_encode(const std::string &s) {
+    std::string enc;
+    for (unsigned char ch : s) {
+        if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') enc += (char)ch;
+        else { char b[8]; snprintf(b, sizeof(b), "%%%02X", ch); enc += b; }
+    }
+    return enc;
+}
+static std::string run_shell(const std::string &c) {
+    FILE *p = popen(c.c_str(), "r");
+    if (!p) return "{\"rc\":-1,\"output\":\"popen failed\"}";
+    std::string out; char buf[512]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
+    int rc = pclose(p);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return "{\"rc\":" + std::to_string(rc) + ",\"output\":\"" + json_escape(out) + "\"}";
+}
+/* Deliver Minecraft's own connect URI to the RUNNING activity as SINGLE_TOP.
+ * Runs `am` from THIS process (the game's own uid owns MinecraftActivity), so
+ * no launchDisplayId permission check and no second activity instance. */
+static std::string deliver_connect_uri(const std::string &world) {
+    char shell[1024];
+    snprintf(shell, sizeof(shell),
+        "am start -f 0x20000000 -a android.intent.action.VIEW "
+        "-d 'minecraft://connect/?localWorld=%s' "
+        "-n org.levimc.launcher/.core.minecraft.MinecraftActivity 2>&1",
+        url_encode(world).c_str());
+    return run_shell(shell);
+}
+static void cmd_world_enter(const std::string &cmd) {
+    std::string name = cmd.size() > 12 ? cmd.substr(12) : "";
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+    if (name.empty()) { gReply = "{\"ok\":false,\"error\":\"usage: world_enter NAME\"}"; return; }
+    std::string r = deliver_connect_uri(name);
+    char b[768];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"action\":\"world_enter\",\"world\":\"%s\",\"pid\":%d,"
+        "\"force_stopped\":false,\"engine\":%s}",
+        json_escape(name).c_str(), (int)getpid(), r.c_str());
+    gReply = b;
+}
+static void cmd_world_exit_touch(const std::string &cmd) {
+    int x = 0, y = 0;
+    sscanf(cmd.c_str(), "world_exit %d %d", &x, &y);
+    key_event(111);          // ESC -> pause menu
+    usleep(900000);
+    if (x > 0 && y > 0) { touch_tap(x, y); usleep(700000); }
+    char b[512];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"action\":\"world_exit_touch\",\"pid\":%d,\"force_stopped\":false,"
+        "\"steps\":[\"ESC pause\",\"tap %d,%d\"],\"note\":\"tap coords tune the Save & Quit button\"}",
+        (int)getpid(), x, y);
+    gReply = b;
+}
+
+/* ---- ClientInstance resolution + native world_exit ----------------------
+ * Live-verified chain on 1.26.66.1 (build e96ddd68...):
+ *   HudScreenController* (tick/hud hook x0)   vtable 0x139bc940
+ *     +0x8d8 -> ClientInstanceScreenModel*     vtable 0x13982b88
+ *        +0x58 -> ClientInstance*              vtable 0x138909e0
+ * ClientInstance vtable slot 24 (offset 0xc0) = FDE 0x9b7b418:
+ *   signature (this, bool switchScreen, bool sync); the prologue captures
+ *   w1/w2 and the body toggles the leave-state flags +0x6e3/+0x6e5 whose
+ *   getters are slots 47/48/49 (ldrb w0,[x0,#0x6e3|0x6e5|0x6e6]; ret).
+ * Called on the game thread (drain_queue) under the Crash Guard. */
+static constexpr uintptr_t kHudScreenVt = 0x139bc940;
+static constexpr uintptr_t kCiScreenModelVt = 0x13982b88;
+static constexpr uintptr_t kClientInstanceVts[] =
+    {0x138909e0, 0x13891790, 0x138917a8, 0x138917e8, 0x13891850, 0x13891888};
+static constexpr int kRequestLeaveGameSlot = 24;
+static std::atomic<uintptr_t> gClientInstance{0};
+
+static uintptr_t resolve_client_instance(uintptr_t *outModel, uintptr_t *outHud) {
+    uintptr_t hud = gHudThis.load();
+    uintptr_t model = 0, ci = 0;
+    if (outHud) *outHud = hud;
+    if (hud && in_maps(hud, 8, "r", nullptr) && *(uintptr_t *)hud == gBase + kHudScreenVt) {
+        if (in_maps(hud + 0x8d8, 8, "r", nullptr)) model = *(uintptr_t *)(hud + 0x8d8);
+    }
+    if (outModel) *outModel = model;
+    if (model && in_maps(model, 8, "r", nullptr) && *(uintptr_t *)model == gBase + kCiScreenModelVt) {
+        if (in_maps(model + 0x58, 8, "r", nullptr)) ci = *(uintptr_t *)(model + 0x58);
+    }
+    if (ci) {
+        uintptr_t vp = in_maps(ci, 8, "r", nullptr) ? *(uintptr_t *)ci : 0;
+        bool ok = false;
+        for (auto v : kClientInstanceVts) if (vp == gBase + v) ok = true;
+        if (!ok) ci = 0;
+    }
+    if (ci) gClientInstance.store(ci);
+    return ci;
+}
+
+static void cmd_ci_state() {
+    uintptr_t model = 0, hud = 0;
+    uintptr_t ci = resolve_client_instance(&model, &hud);
+    if (!ci) {
+        char b[384];
+        snprintf(b, sizeof(b),
+            "{\"ok\":false,\"error\":\"ClientInstance not resolved\","
+            "\"hud\":\"0x%llx\",\"model\":\"0x%llx\"}",
+            (unsigned long long)hud, (unsigned long long)model);
+        gReply = b; return;
+    }
+    uintptr_t vt = *(uintptr_t *)ci;
+    uintptr_t slot = in_maps(vt + kRequestLeaveGameSlot * 8, 8, "r", "mc")
+        ? *(uintptr_t *)(vt + kRequestLeaveGameSlot * 8) : 0;
+    unsigned char f6e3 = 0, f6e5 = 0, f6e6 = 0, f2b1 = 0;
+    if (in_maps(ci, 0x6f0, "r", nullptr)) {
+        unsigned char *q = (unsigned char *)ci;
+        f6e3 = q[0x6e3]; f6e5 = q[0x6e5]; f6e6 = q[0x6e6]; f2b1 = q[0x2b1];
+    }
+    char b[640];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"hud\":\"0x%llx\",\"model\":\"0x%llx\",\"ci\":\"0x%llx\","
+        "\"vptr_rva\":\"0x%llx\",\"slot24\":\"0x%llx\",\"slot24_rva\":\"0x%llx\","
+        "\"f6e3\":%u,\"f6e5\":%u,\"f6e6\":%u,\"f2b1\":%u,\"pid\":%d}",
+        (unsigned long long)hud, (unsigned long long)model, (unsigned long long)ci,
+        (unsigned long long)(vt - gBase), (unsigned long long)slot,
+        (unsigned long long)(slot ? slot - gBase : 0),
+        f6e3, f6e5, f6e6, f2b1, (int)getpid());
+    gReply = b;
+}
+
+static void cmd_world_exit_native(const std::string &cmd) {
+    int a1 = 1, a2 = 0;
+    sscanf(cmd.c_str(), "world_exit %d %d", &a1, &a2);
+    uintptr_t model = 0, hud = 0;
+    uintptr_t ci = resolve_client_instance(&model, &hud);
+    uintptr_t slot = 0, vt = 0;
+    if (ci) {
+        vt = *(uintptr_t *)ci;
+        if (in_maps(vt + kRequestLeaveGameSlot * 8, 8, "r", "mc"))
+            slot = *(uintptr_t *)(vt + kRequestLeaveGameSlot * 8);
+    }
+    if (!ci || !slot || !in_maps(slot, 4, "x", "mc")) {
+        char b[448];
+        snprintf(b, sizeof(b),
+            "{\"ok\":false,\"error\":\"world_exit unresolved\",\"hud\":\"0x%llx\","
+            "\"model\":\"0x%llx\",\"ci\":\"0x%llx\",\"slot24\":\"0x%llx\"}",
+            (unsigned long long)hud, (unsigned long long)model,
+            (unsigned long long)ci, (unsigned long long)slot);
+        gReply = b; return;
+    }
+    ((void (*)(void *, int, int))slot)((void *)ci, a1, a2);
+    char b[448];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"action\":\"world_exit\",\"native\":true,\"args\":[%d,%d],"
+        "\"ci\":\"0x%llx\",\"slot24\":\"0x%llx\",\"slot24_rva\":\"0x%llx\","
+        "\"pid\":%d,\"force_stopped\":false}",
+        a1, a2, (unsigned long long)ci, (unsigned long long)slot,
+        (unsigned long long)(slot - gBase), (int)getpid());
+    gReply = b;
+}
+static void cmd_open_settings(const std::string &cmd) {
+    int x = 0, y = 0;
+    sscanf(cmd.c_str(), "open_settings %d %d", &x, &y);
+    key_event(111); usleep(900000);
+    if (x > 0 && y > 0) { touch_tap(x, y); usleep(600000); }
+    char b[256];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"action\":\"open_settings\",\"pid\":%d,\"tap\":[%d,%d]}",
+        (int)getpid(), x, y);
+    gReply = b;
+}
+static void cmd_create_world(const std::string &cmd) {
+    char name[128] = "";
+    int flat = 0;
+    sscanf(cmd.c_str(), "create_world %127s %d", name, &flat);
+    if (!name[0]) { gReply = "{\"ok\":false,\"error\":\"usage: create_world NAME [flat]\"}"; return; }
+    char b[512];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"action\":\"create_world\",\"world\":\"%s\",\"flat\":%d,\"pid\":%d,"
+        "\"note\":\"title-screen UI sequence; requires Play>Create taps\"}",
+        json_escape(name).c_str(), flat, (int)getpid());
+    gReply = b;
+}
+static void cmd_tp(const std::string &cmd) {
+    double x = 0, y = 0, z = 0;
+    if (sscanf(cmd.c_str(), "tp %lf %lf %lf", &x, &y, &z) != 3) {
+        gReply = "{\"ok\":false,\"error\":\"usage: tp X Y Z\"}"; return;
+    }
+    char sc[128]; snprintf(sc, sizeof(sc), "/tp @s %.2f %.2f %.2f", x, y, z);
+    std::string wrapped = std::string("cmd ") + sc;
+    cmd_slash(wrapped);
+}
+static void cmd_look_at(const std::string &cmd) {
+    double x = 0, y = 0, z = 0;
+    if (sscanf(cmd.c_str(), "look_at %lf %lf %lf", &x, &y, &z) != 3) {
+        gReply = "{\"ok\":false,\"error\":\"usage: look_at X Y Z\"}"; return;
+    }
+    char sc[160];
+    snprintf(sc, sizeof(sc), "/tp @s ~ ~ ~ facing %.2f %.2f %.2f", x, y, z);
+    std::string wrapped = std::string("cmd ") + sc;
+    cmd_slash(wrapped);
+}
+
 static void cmd_move(const std::string &cmd) {
     char dir[32] = {0}; int ms = 200; int sprint = 0;
     sscanf(cmd.c_str(), "move %31s %d %d", dir, &ms, &sprint);
@@ -765,6 +1005,608 @@ struct WeakPtrRaw { void *counter; void *reserved; };
 static bool lib_data_ptr(uintptr_t v) {
     return v && in_maps(v, 8, "r", "mc");
 }
+
+/* HashedString at +0xc8 -> embedded std::string (0x134ef5bc).
+ * SSO: byte0 flag; flag&1 == long form (ptr@+8, len@+16), else len=byte0>>1. */
+static std::string hashed_name(uintptr_t hs) {
+    if (!gBase || !in_maps(hs, 8, "r", nullptr)) return "";
+    using HashGetStr = void *(*)(void *);
+    void *sp = ((HashGetStr)(gBase + 0x134ef5bc))((void *)hs);
+    if (!sp || !in_maps((uintptr_t)sp, 1, "r", nullptr)) return "";
+    const unsigned char *b = (const unsigned char *)sp;
+    if (b[0] & 1) {
+        const char *q = nullptr; size_t n = 0;
+        memcpy(&q, b + 8, 8); memcpy(&n, b + 16, 8);
+        if (!q || !n || n > 160 || !in_maps((uintptr_t)q, n, "r", nullptr)) return "";
+        return std::string(q, n);
+    }
+    size_t n = b[0] >> 1;
+    if (!n || n > 22) return "";
+    return std::string((const char *)b + 1, n);
+}
+/* ---- LocalPlayer capture: LocalPlayer-only vtable overrides -------------
+ * Every probed function exists only in LocalPlayer's vtable (0x139f7a10),
+ * so x0 is the LocalPlayer* whenever one is called. The MTE/TBI top byte is
+ * masked on both the pointer and its vptr before comparison. Per-hook hit
+ * counters and last observed vptr are exposed through lp_state. */
+static constexpr uintptr_t kPtrMask = 0x00FFFFFFFFFFFFFFULL;
+static constexpr uintptr_t kLocalPlayerVt = 0x139f7a10;
+static std::atomic<uintptr_t> gLocalPlayer{0};
+
+#define LP_PROBE(N, RVA)                                                        \
+    static void *gOrigLp##N = nullptr;                                           \
+    static std::atomic<uint64_t> gLpHits##N{0};                                  \
+    static std::atomic<uintptr_t> gLpX0##N{0};                                   \
+    static std::atomic<uintptr_t> gLpVt##N{0};                                   \
+    static void OnLp##N(void *a, uint64_t b1, uint64_t b2, uint64_t b3,          \
+                       uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7) {     \
+        gLpHits##N.fetch_add(1);                                                 \
+        uintptr_t x = (uintptr_t)a & kPtrMask;                                   \
+        if (x && gBase && in_maps(x, 8, "r", nullptr)) {                         \
+            uintptr_t vp = *(uintptr_t *)x & kPtrMask;                           \
+            gLpX0##N.store(x);                                                  \
+            gLpVt##N.store(vp - gBase);                                          \
+            if (vp == gBase + kLocalPlayerVt) gLocalPlayer.store(x);             \
+        }                                                                       \
+        if (gOrigLp##N)                                                         \
+            ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,           \
+                       uint64_t, uint64_t, uint64_t))gOrigLp##N)(                \
+                a, b1, b2, b3, b4, b5, b6, b7);                                  \
+    }
+
+LP_PROBE(0, 0xaf68c88)
+LP_PROBE(1, 0xaf67298)
+LP_PROBE(2, 0xaf68020)
+LP_PROBE(3, 0xaf66d44)
+LP_PROBE(4, 0xaf66940)
+LP_PROBE(5, 0xaf668a8)
+
+static void cmd_lp_state() {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp, 0xd00, "r", nullptr)) {
+        char b[512];
+        snprintf(b, sizeof(b),
+            "{\"ok\":false,\"error\":\"LocalPlayer not captured\",\"lp\":\"0x%llx\","
+            "\"hooks\":{\"af68c88\":[%llu,%llu],\"af67298\":[%llu,%llu],"
+            "\"af68020\":[%llu,%llu],\"af66d44\":[%llu,%llu],"
+            "\"af66940\":[%llu,%llu],\"af668a8\":[%llu,%llu]}}",
+            (unsigned long long)lp,
+            (unsigned long long)gLpHits0.load(), (unsigned long long)gLpVt0.load(),
+            (unsigned long long)gLpHits1.load(), (unsigned long long)gLpVt1.load(),
+            (unsigned long long)gLpHits2.load(), (unsigned long long)gLpVt2.load(),
+            (unsigned long long)gLpHits3.load(), (unsigned long long)gLpVt3.load(),
+            (unsigned long long)gLpHits4.load(), (unsigned long long)gLpVt4.load(),
+            (unsigned long long)gLpHits5.load(), (unsigned long long)gLpVt5.load());
+        gReply = b; return;
+    }
+    float pos[6]; memcpy(pos, (void *)(lp + 0x560), 24);
+    uintptr_t bs = *(uintptr_t *)(lp + 0x660);
+    uintptr_t gm = *(uintptr_t *)(lp + 0xa08);
+    uintptr_t inv = *(uintptr_t *)(lp + 0xc48);
+    uintptr_t pinv = *(uintptr_t *)(lp + 0x590);
+    uintptr_t ci = *(uintptr_t *)(lp + 0xca8);
+    uintptr_t gui = (ci && in_maps(ci + 0x658, 8, "r", nullptr))
+        ? *(uintptr_t *)(ci + 0x658) : 0;
+    char b[1024];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"lp\":\"0x%llx\",\"pos\":[%.3f,%.3f,%.3f],"
+        "\"prev\":[%.3f,%.3f,%.3f],\"block_source\":\"0x%llx\","
+        "\"game_mode\":\"0x%llx\",\"inventory\":\"0x%llx\","
+        "\"player_inventory\":\"0x%llx\",\"client_instance\":\"0x%llx\","
+        "\"gui_data\":\"0x%llx\",\"pid\":%d,"
+        "\"hooks\":{\"af68c88\":[%llu,%llu],\"af67298\":[%llu,%llu],"
+        "\"af68020\":[%llu,%llu],\"af66d44\":[%llu,%llu],"
+        "\"af66940\":[%llu,%llu],\"af668a8\":[%llu,%llu]}}",
+        (unsigned long long)lp, pos[3], pos[4], pos[5], pos[0], pos[1], pos[2],
+        (unsigned long long)bs, (unsigned long long)gm, (unsigned long long)inv,
+        (unsigned long long)pinv, (unsigned long long)ci,
+        (unsigned long long)gui, (int)getpid(),
+        (unsigned long long)gLpHits0.load(), (unsigned long long)gLpVt0.load(),
+        (unsigned long long)gLpHits1.load(), (unsigned long long)gLpVt1.load(),
+        (unsigned long long)gLpHits2.load(), (unsigned long long)gLpVt2.load(),
+        (unsigned long long)gLpHits3.load(), (unsigned long long)gLpVt3.load(),
+        (unsigned long long)gLpHits4.load(), (unsigned long long)gLpVt4.load(),
+        (unsigned long long)gLpHits5.load(), (unsigned long long)gLpVt5.load());
+    gReply = b;
+}
+
+/* BlockSource resolution: LocalPlayer+0x660 first, then the verified
+ * ClientInstance+0x1b8 -> LevelRenderer+0x3c0 -> ClientLevel+0x20c0 chain. */
+static uintptr_t resolve_block_source() {
+    uintptr_t lp = gLocalPlayer.load();
+    uintptr_t bs = (lp && in_maps(lp + 0x660, 8, "r", nullptr))
+        ? *(uintptr_t *)(lp + 0x660) : 0;
+    if (bs && in_maps(bs, 8, "r", nullptr)) return bs;
+    uintptr_t model = 0, hud = 0;
+    uintptr_t ci = resolve_client_instance(&model, &hud);
+    if (!ci || !in_maps(ci + 0x1b8, 8, "r", nullptr)) return 0;
+    uintptr_t lr = *(uintptr_t *)(ci + 0x1b8);
+    if (!lr || !in_maps(lr + 0x3c0, 8, "r", nullptr)) return 0;
+    uintptr_t cl = *(uintptr_t *)(lr + 0x3c0);
+    if (!cl || !in_maps(cl + 0x20c0, 8, "r", nullptr)) return 0;
+    bs = *(uintptr_t *)(cl + 0x20c0);
+    return (bs && in_maps(bs, 8, "r", nullptr)) ? bs : 0;
+}
+
+static std::string block_name_at(uintptr_t bs, int x, int y, int z, uintptr_t *outBlk) {
+    *outBlk = 0;
+    uintptr_t vt = *(uintptr_t *)bs;
+    if (!in_maps(vt + 2 * 8, 8, "r", "mc")) return "";
+    uintptr_t fn = *(uintptr_t *)(vt + 2 * 8);
+    if (!in_maps(fn, 4, "x", "mc")) return "";
+    struct { int x, y, z; } pos = {x, y, z};
+    void *blk = ((void *(*)(void *, void *))fn)((void *)bs, &pos);
+    *outBlk = (uintptr_t)blk;
+    std::string name;
+    if (blk && in_maps((uintptr_t)blk, 0x70, "r", nullptr)) {
+        uintptr_t leg = *(uintptr_t *)((uintptr_t)blk + 0x68);
+        if (leg && in_maps(leg + 0xc8, 0x10, "r", nullptr))
+            name = hashed_name(leg + 0xc8);
+    }
+    return name;
+}
+
+static bool interesting_block(const std::string &n) {
+    if (n.empty() || n == "minecraft:air") return false;
+    return n.find("ore") != std::string::npos || n.find("log") != std::string::npos ||
+           n.find("water") != std::string::npos || n.find("lava") != std::string::npos ||
+           n.find("chest") != std::string::npos || n.find("coal") != std::string::npos ||
+           n.find("iron") != std::string::npos || n.find("gold") != std::string::npos ||
+           n.find("diamond") != std::string::npos || n.find("gravel") != std::string::npos;
+}
+
+static void cmd_scan_blocks(const std::string &cmd) {
+    int radius = 8;
+    sscanf(cmd.c_str(), "scan_blocks %d", &radius);
+    if (radius < 1) radius = 1;
+    if (radius > 32) radius = 32;
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp) { gReply = "{\"ok\":false,\"error\":\"LocalPlayer not captured\"}"; return; }
+    float pos[6]; memcpy(pos, (void *)(lp + 0x560), 24);
+    int cx = (int)floorf(pos[3]), cy = (int)floorf(pos[4]), cz = (int)floorf(pos[5]);
+    uintptr_t bs = resolve_block_source();
+    if (!bs) { gReply = "{\"ok\":false,\"error\":\"BlockSource unavailable\"}"; return; }
+    int ylo = cy - 8, yhi = cy + 8;
+    std::string out = "{\"ok\":true,\"center\":[" + std::to_string(cx) + "," +
+        std::to_string(cy) + "," + std::to_string(cz) + "],\"radius\":" +
+        std::to_string(radius) + ",\"hits\":[";
+    int found = 0;
+    for (int x = cx - radius; x <= cx + radius && found < 120; x++)
+      for (int z = cz - radius; z <= cz + radius && found < 120; z++)
+        for (int y = ylo; y <= yhi && found < 120; y++) {
+            uintptr_t blk = 0;
+            std::string n = block_name_at(bs, x, y, z, &blk);
+            if (!interesting_block(n)) continue;
+            if (found) out += ",";
+            out += "[" + std::to_string(x) + "," + std::to_string(y) + "," +
+                   std::to_string(z) + ",\"" + n + "\"]";
+            found++;
+        }
+    out += "],\"count\":" + std::to_string(found) + "}";
+    gReply = out;
+}
+
+static void cmd_input_probe(const std::string &cmd) {
+    int ms = 400;
+    sscanf(cmd.c_str(), "input_probe %d", &ms);
+    uintptr_t model = 0, hud = 0;
+    uintptr_t ci = resolve_client_instance(&model, &hud);
+    if (!ci) { gReply = "{\"ok\":false,\"error\":\"no ClientInstance\"}"; return; }
+    static const unsigned offs[] = {0x1a0,0x698,0x1f0,0xd08,0x1b8,0x310,0x338,0x660,
+        0x670,0x688,0x200,0xac8,0xad0,0x5e0,0x208,0x668,0x1e0,0x280,0x1c8,0x1d8,
+        0x610,0x9d8,0x618,0x620,0x638,0x640,0x648,0x650,0x970,0xa38,0xa48,0x2f0,
+        0xa88,0xa30,0x1e8,0xa80,0xac0,0xaf0,0x658,0x6d0,0x6e0,0x6e8};
+    auto sample = [&](std::string &out) {
+        static const char *hx = "0123456789abcdef";
+        out = "[";
+        bool first = true;
+        for (unsigned off : offs) {
+            uintptr_t p = 0;
+            if (in_maps(ci + off, 8, "r", nullptr)) p = *(uintptr_t *)(ci + off);
+            if (!p || !in_maps(p, 0x80, "r", nullptr)) continue;
+            const unsigned char *b = (const unsigned char *)p;
+            if (!first) out += ",";
+            first = false;
+            char hdr[64];
+            snprintf(hdr, sizeof(hdr), "[\"0x%x\",\"", off);
+            out += hdr;
+            for (int i = 0; i < 0x80; i++) { out += hx[b[i] >> 4]; out += hx[b[i] & 15]; }
+            out += "\"]";
+        }
+        out += "]";
+    };
+    std::string idle, held;
+    sample(idle);
+    char tb[192];
+    snprintf(tb, sizeof(tb), "{\"action\":\"touch\",\"kind\":\"down\",\"index\":0,\"pointers\":[[0,150,390]]}");
+    engine_rpc(tb);
+    usleep(ms * 1000);
+    sample(held);
+    snprintf(tb, sizeof(tb), "{\"action\":\"touch\",\"kind\":\"up\",\"index\":0,\"pointers\":[[0,150,390]]}");
+    engine_rpc(tb);
+    gReply = "{\"ok\":true,\"idle\":" + idle + ",\"held\":" + held + "}";
+}
+
+/* ---- EnTT ECS pool lookup (verified live walk) ---------------------------
+ * registry = *(LocalPlayer+0x10); entity = *(u32)(LocalPlayer+0x18).
+ * pools vector: begin=*(reg+0x50), end=*(reg+0x58), entry=32 bytes:
+ *   +0x08 hash, +0x10 storage*. Storage is a basic_storage<T> whose vptr
+ *   minus gBase identifies the component type (RTTI-verified RVAs below).
+ * Packed entities: begin=*(storage+0x20), end=*(storage+0x28) (u32 array).
+ * Packed data pages: begin=*(storage+0x50); page=*(begin+(dense>>7)*8);
+ *   elem = page + (dense&0x7f)*elemSize. */
+static constexpr uintptr_t kStateVectorVt = 0x13795160;
+static constexpr uintptr_t kActorRotVt    = 0x13794d50;
+static constexpr uintptr_t kHeadRotVt     = 0x13ac4d30;
+static constexpr uintptr_t kMoveInputVt   = 0x1389d758;
+static constexpr uintptr_t kRawMoveInputVt= 0x1389ce38;
+
+static bool ecs_elem(uintptr_t vtRva, size_t elemSize, uintptr_t &elemOut) {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0x18, 8, "r", nullptr)) return false;
+    uintptr_t reg = *(uintptr_t *)(lp + 0x10);
+    uint32_t ent = *(uint32_t *)(lp + 0x18);
+    if (!reg || !in_maps(reg + 0x58, 8, "r", nullptr)) return false;
+    uintptr_t poolbase = *(uintptr_t *)(reg + 0x50);
+    uintptr_t sentinel = *(uintptr_t *)(reg + 0x58);
+    if (!poolbase || !sentinel || sentinel <= poolbase) return false;
+    size_t count = (sentinel - poolbase) / 32;
+    if (count > 8192) return false;
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t entry = poolbase + i * 32;
+        if (!in_maps(entry + 0x18, 8, "r", nullptr)) continue;
+        uintptr_t st = *(uintptr_t *)(entry + 0x10);
+        if (!st || !in_maps(st, 0x68, "r", nullptr)) continue;
+        if (*(uintptr_t *)st - gBase != vtRva) continue;
+        uintptr_t eb = *(uintptr_t *)(st + 0x20);
+        uintptr_t ee = *(uintptr_t *)(st + 0x28);
+        if (!eb || !ee || ee <= eb) return false;
+        size_t n = (ee - eb) / 4;
+        if (n > 100000) return false;
+        long dense = -1;
+        for (size_t j = 0; j < n; j++) {
+            if (!in_maps(eb + j * 4, 4, "r", nullptr)) break;
+            if (*(uint32_t *)(eb + j * 4) == ent) { dense = (long)j; break; }
+        }
+        if (dense < 0) return false;
+        uintptr_t pb = *(uintptr_t *)(st + 0x50);
+        if (!pb || !in_maps(pb + (dense >> 7) * 8, 8, "r", nullptr)) return false;
+        uintptr_t page = *(uintptr_t *)(pb + (dense >> 7) * 8);
+        if (!page) return false;
+        elemOut = page + (size_t)(dense & 0x7f) * elemSize;
+        return true;
+    }
+    return false;
+}
+
+static void cmd_lp_rot() {
+    uintptr_t el = 0, eh = 0;
+    bool okR = ecs_elem(kActorRotVt, 16, el);
+    bool okH = ecs_elem(kHeadRotVt, 16, eh);
+    float r[4] = {0,0,0,0}, h[4] = {0,0,0,0};
+    if (okR && in_maps(el, 16, "r", nullptr)) memcpy(r, (void *)el, 16);
+    if (okH && in_maps(eh, 16, "r", nullptr)) memcpy(h, (void *)eh, 16);
+    char b[640];
+    snprintf(b, sizeof(b),
+        "{\"ok\":%s,\"pitch\":%.4f,\"yaw\":%.4f,\"prev_pitch\":%.4f,\"prev_yaw\":%.4f,"
+        "\"head\":[%.4f,%.4f,%.4f,%.4f],\"rot_elem\":\"0x%llx\",\"head_elem\":\"0x%llx\"}",
+        (okR ? "true" : "false"), r[0], r[1], r[2], r[3], h[0], h[1], h[2], h[3],
+        (unsigned long long)el, (unsigned long long)eh);
+    gReply = b;
+}
+
+static void cmd_lp_look(const std::string &cmd) {
+    float yaw = 0, pitch = 0;
+    sscanf(cmd.c_str(), "lp_look %f %f", &yaw, &pitch);
+    uintptr_t el = 0;
+    if (!ecs_elem(kActorRotVt, 16, el) || !in_maps(el, 16, "rw", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"ActorRotation unavailable\"}"; return;
+    }
+    float v[4] = {pitch, yaw, pitch, yaw};
+    memcpy((void *)el, v, 16);
+    float r[4] = {0,0,0,0};
+    memcpy(r, (void *)el, 16);
+    char b[320];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"pitch\":%.4f,\"yaw\":%.4f,\"prev_pitch\":%.4f,\"prev_yaw\":%.4f,\"elem\":\"0x%llx\"}",
+        r[0], r[1], r[2], r[3], (unsigned long long)el);
+    gReply = b;
+}
+
+/* Native movement injection: re-applied on every OnTick while active. */
+static std::atomic<int> gMoveWhich{-1};
+static std::atomic<unsigned> gMoveOff{0};
+static std::atomic<float> gMoveVal{0};
+static void apply_move_tick() {
+    int w = gMoveWhich.load();
+    if (w < 0) return;
+    uintptr_t el = 0;
+    if (!ecs_elem(w ? kMoveInputVt : kRawMoveInputVt, 16, el)) return;
+    if (!in_maps(el + gMoveOff.load(), 4, "rw", nullptr)) return;
+    *(float *)(el + gMoveOff.load()) = gMoveVal.load();
+}
+
+static void read_pos(char *out, size_t n) {
+    uintptr_t lp = gLocalPlayer.load();
+    float p[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+    snprintf(out, n, "[%.3f,%.3f,%.3f]", p[0], p[1], p[2]);
+}
+
+static void cmd_lp_move_start(const std::string &cmd) {
+    int which = 0, off = 0; float val = 1.0f;
+    sscanf(cmd.c_str(), "lp_move_start %d %d %f", &which, &off, &val);
+    char posb[64]; read_pos(posb, sizeof(posb));
+    gMoveWhich.store(which); gMoveOff.store((unsigned)off); gMoveVal.store(val);
+    uintptr_t el = 0;
+    bool ok = ecs_elem(which ? kMoveInputVt : kRawMoveInputVt, 16, el);
+    if (ok) apply_move_tick();
+    char b[384];
+    snprintf(b, sizeof(b),
+        "{\"ok\":%s,\"which\":%d,\"off\":%d,\"val\":%.3f,\"elem\":\"0x%llx\",\"pos_before\":%s}",
+        (ok ? "true" : "false"), which, off, val, (unsigned long long)el, posb);
+    gReply = b;
+}
+
+static void cmd_lp_move_stop() {
+    int which = gMoveWhich.load();
+    unsigned off = gMoveOff.load();
+    gMoveWhich.store(-1);
+    uintptr_t el = 0;
+    if (which >= 0 && ecs_elem(which ? kMoveInputVt : kRawMoveInputVt, 16, el) &&
+        in_maps(el + off, 4, "rw", nullptr))
+        *(float *)(el + off) = 0.0f;
+    char posb[64]; read_pos(posb, sizeof(posb));
+    char b[320];
+    snprintf(b, sizeof(b), "{\"ok\":true,\"pos_after\":%s,\"elem\":\"0x%llx\"}",
+             posb, (unsigned long long)el);
+    gReply = b;
+}
+
+static void cmd_lp_place(const std::string &cmd) {
+    int x = 0, y = 0, z = 0, face = 1, slot = 7, a = 1, bb = 1;
+    sscanf(cmd.c_str(), "lp_place %d %d %d %d %d %d %d", &x, &y, &z, &face, &slot, &a, &bb);
+    uintptr_t lp = gLocalPlayer.load();
+    uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
+        ? *(uintptr_t *)(lp + 0xa08) : 0;
+    if (!gm || !in_maps(gm, 8, "r", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"GameMode unavailable\"}"; return;
+    }
+    uintptr_t vt = *(uintptr_t *)gm;
+    if (slot < 0 || slot > 20 || !in_maps(vt + slot * 8, 8, "r", "mc")) {
+        gReply = "{\"ok\":false,\"error\":\"bad slot\"}"; return;
+    }
+    uintptr_t fn = *(uintptr_t *)(vt + slot * 8);
+    if (!in_maps(fn, 4, "x", "mc")) {
+        gReply = "{\"ok\":false,\"error\":\"fn not executable\"}"; return;
+    }
+    struct { int x, y, z; } pos = {x, y, z};
+    ((void (*)(void *, void *, unsigned char, unsigned char, unsigned char))fn)(
+        (void *)gm, &pos, (unsigned char)face, (unsigned char)a, (unsigned char)bb);
+    char b[384];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"x\":%d,\"y\":%d,\"z\":%d,\"face\":%d,\"slot\":%d,\"fn\":\"0x%llx\",\"game_mode\":\"0x%llx\"}",
+        x, y, z, face, slot, (unsigned long long)fn, (unsigned long long)gm);
+    gReply = b;
+}
+
+static void cmd_lp_place8(const std::string &cmd) {
+    int x = 0, y = 0, z = 0, face = 1, sel = 0; float fv = 1.0f;
+    sscanf(cmd.c_str(), "lp_place8 %d %d %d %d %d %f", &x, &y, &z, &face, &sel, &fv);
+    uintptr_t lp = gLocalPlayer.load();
+    uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
+        ? *(uintptr_t *)(lp + 0xa08) : 0;
+    if (!gm || !in_maps(gm, 8, "r", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"GameMode unavailable\"}"; return;
+    }
+    uintptr_t vt = *(uintptr_t *)gm;
+    uintptr_t fn = in_maps(vt + 8 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 8 * 8) : 0;
+    if (!fn || !in_maps(fn, 4, "x", "mc")) {
+        gReply = "{\"ok\":false,\"error\":\"fn8 unavailable\"}"; return;
+    }
+    struct { int x, y, z; } pos = {x, y, z};
+    ((void (*)(void *, void *, unsigned char, int, float))fn)(
+        (void *)gm, &pos, (unsigned char)face, sel, fv);
+    char b[384];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"x\":%d,\"y\":%d,\"z\":%d,\"face\":%d,\"sel\":%d,\"fval\":%.3f,\"fn\":\"0x%llx\"}",
+        x, y, z, face, sel, fv, (unsigned long long)fn);
+    gReply = b;
+}
+
+static bool read_rot(float &pitch, float &yaw) {
+    uintptr_t el = 0;
+    if (!ecs_elem(kActorRotVt, 16, el) || !in_maps(el, 16, "r", nullptr)) return false;
+    float v[4]; memcpy(v, (void *)el, 16);
+    pitch = v[0]; yaw = v[1];
+    return true;
+}
+
+static float angle_diff(float target, float cur) {
+    float d = target - cur;
+    while (d > 180.0f) d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    return d;
+}
+
+static uint64_t mono_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Tick-driven closed-loop look (no sleeping on the game thread). */
+static std::atomic<bool> gLookActive{false};
+static std::atomic<float> gLookTYaw{0}, gLookTPitch{0};
+static std::atomic<uint64_t> gLookNextMs{0};
+static std::atomic<int> gLookIters{0};
+
+static void apply_look_tick() {
+    if (!gLookActive.load()) return;
+    uint64_t now = mono_ms();
+    if (now < gLookNextMs.load()) return;
+    float pitch = 0, yaw = 0;
+    if (!read_rot(pitch, yaw)) { gLookActive.store(false); return; }
+    float dyaw = angle_diff(gLookTYaw.load(), yaw);
+    float dpit = gLookTPitch.load() - pitch;
+    if (fabsf(dyaw) < 1.5f && fabsf(dpit) < 1.5f) { gLookActive.store(false); return; }
+    int dx = (int)(dyaw * 3.0f);
+    int dy = (int)(dpit * 3.0f);
+    if (dx > 700) dx = 700; if (dx < -700) dx = -700;
+    if (dy > 500) dy = 500; if (dy < -500) dy = -500;
+    if (dx == 0 && dy == 0) { gLookActive.store(false); return; }
+    char b[256];
+    snprintf(b, sizeof(b),
+        "{\"action\":\"swipe\",\"x1\":960,\"y1\":540,\"x2\":%d,\"y2\":%d,\"durationMs\":110}",
+        960 + dx, 540 + dy);
+    engine_rpc(b);
+    gLookIters.fetch_add(1);
+    gLookNextMs.store(now + 350);
+}
+
+static void cmd_lp_look2(const std::string &cmd) {
+    float tyaw = 0, tpitch = 0;
+    sscanf(cmd.c_str(), "lp_look2 %f %f", &tyaw, &tpitch);
+    if (tpitch > 89.0f) tpitch = 89.0f;
+    if (tpitch < -89.0f) tpitch = -89.0f;
+    gLookTYaw.store(tyaw); gLookTPitch.store(tpitch);
+    gLookIters.store(0); gLookNextMs.store(0);
+    gLookActive.store(true);
+    float pitch = 0, yaw = 0;
+    read_rot(pitch, yaw);
+    char b[320];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"target_yaw\":%.3f,\"target_pitch\":%.3f,\"yaw\":%.4f,\"pitch\":%.4f}",
+        tyaw, tpitch, yaw, pitch);
+    gReply = b;
+}
+
+/* Tick-driven joystick walk: down -> drag up (forward) -> hold -> up. */
+static std::atomic<bool> gTouchActive{false};
+static std::atomic<int> gTouchPhase{0};
+static std::atomic<uint64_t> gTouchNextMs{0};
+static std::atomic<uint64_t> gTouchDeadlineMs{0};
+static std::atomic<int> gTouchDragY{325};
+static std::atomic<int> gTouchX{150};
+static std::atomic<int> gTouchY0{390};
+
+static void apply_touch_tick() {
+    if (!gTouchActive.load()) return;
+    uint64_t now = mono_ms();
+    int ph = gTouchPhase.load();
+    char b[256];
+    if (ph == 0) {
+        if (now < gTouchNextMs.load()) return;
+        snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"down\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchX.load(), gTouchY0.load());
+        engine_rpc(b);
+        gTouchPhase.store(1);
+        gTouchNextMs.store(now + 150);
+    } else if (ph == 1) {
+        if (now < gTouchNextMs.load()) return;
+        snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"move\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchX.load(), gTouchDragY.load());
+        engine_rpc(b);
+        gTouchPhase.store(2);
+        gTouchNextMs.store(now);
+    } else if (ph == 2) {
+        if (now < gTouchDeadlineMs.load()) {
+            if (now >= gTouchNextMs.load()) {
+                snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"move\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchX.load(), gTouchDragY.load());
+                engine_rpc(b);
+                gTouchNextMs.store(now + 50);
+            }
+            return;
+        }
+        snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"up\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchX.load(), gTouchDragY.load());
+        engine_rpc(b);
+        gTouchPhase.store(3);
+        gTouchActive.store(false);
+    }
+}
+
+static void cmd_lp_move_touch(const std::string &cmd) {
+    int ms = 1000, dragy = 325, tx = 150, ty0 = 390;
+    sscanf(cmd.c_str(), "lp_move_touch %d %d %d %d", &ms, &dragy, &tx, &ty0);
+    gTouchDragY.store(dragy); gTouchX.store(tx); gTouchY0.store(ty0);
+    if (ms < 100) ms = 100;
+    if (ms > 5000) ms = 5000;
+    char pb[64];
+    read_pos(pb, sizeof(pb));
+    gTouchPhase.store(0);
+    gTouchNextMs.store(0);
+    gTouchDeadlineMs.store(mono_ms() + 150 + (uint64_t)ms);
+    gTouchActive.store(true);
+    char out[384];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"pos_before\":%s,\"ms\":%d,\"started\":true}",
+        pb, ms);
+    gReply = out;
+}
+
+static void cmd_lp_dump(const std::string &cmd) {
+    unsigned off = 0; int len = 256;
+    sscanf(cmd.c_str(), "lp_dump %x %d", &off, &len);
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || len < 8 || len > 4096 || off > 0x2000) {
+        gReply = "{\"ok\":false,\"error\":\"bad lp_dump\"}"; return;
+    }
+    if (!in_maps(lp + off, len, "r", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"unreadable\"}"; return;
+    }
+    static const char *hx = "0123456789abcdef";
+    const unsigned char *b = (const unsigned char *)(lp + off);
+    std::string out = "{\"ok\":true,\"off\":" + std::to_string(off) + ",\"hex\":\"";
+    for (int i = 0; i < len; i++) { out += hx[b[i] >> 4]; out += hx[b[i] & 15]; }
+    out += "\"}";
+    gReply = out;
+}
+
+static void cmd_lp_break(const std::string &cmd) {
+    int x = 0, y = 0, z = 0, face = 1;
+    sscanf(cmd.c_str(), "lp_break %d %d %d %d", &x, &y, &z, &face);
+    uintptr_t lp = gLocalPlayer.load();
+    uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
+        ? *(uintptr_t *)(lp + 0xa08) : 0;
+    if (!gm || !in_maps(gm, 8, "r", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"GameMode unavailable\"}"; return;
+    }
+    uintptr_t vt = *(uintptr_t *)gm;
+    struct { int x, y, z; } pos = {x, y, z};
+    unsigned char f = (unsigned char)face, has = 0;
+    uintptr_t fn2 = in_maps(vt + 2 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 2 * 8) : 0;
+    uintptr_t fn3 = in_maps(vt + 3 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 3 * 8) : 0;
+    uintptr_t fn4 = in_maps(vt + 4 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 4 * 8) : 0;
+    if (fn2 && in_maps(fn2, 4, "x", "mc"))
+        ((void (*)(void *, void *, unsigned char, unsigned char *))fn2)((void *)gm, &pos, f, &has);
+    if (fn4 && in_maps(fn4, 4, "x", "mc")) {
+        float pp[3] = {0, 0, 0};
+        ((void (*)(void *, void *, unsigned char, void *, unsigned char *))fn4)((void *)gm, &pos, f, pp, &has);
+    }
+    if (fn3 && in_maps(fn3, 4, "x", "mc"))
+        ((void (*)(void *, void *, unsigned char))fn3)((void *)gm, &pos, f);
+    char b[320];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"x\":%d,\"y\":%d,\"z\":%d,\"face\":%d,\"game_mode\":\"0x%llx\","
+        "\"slot2\":\"0x%llx\",\"slot3\":\"0x%llx\",\"slot4\":\"0x%llx\",\"has\":%u}",
+        x, y, z, face, (unsigned long long)gm, (unsigned long long)fn2,
+        (unsigned long long)fn3, (unsigned long long)fn4, has);
+    gReply = b;
+}
+
+static void cmd_block_at(const std::string &cmd) {
+    int x = 0, y = 0, z = 0;
+    sscanf(cmd.c_str(), "block_at %d %d %d", &x, &y, &z);
+    uintptr_t bs = resolve_block_source();
+    if (!bs) { gReply = "{\"ok\":false,\"error\":\"BlockSource unavailable\"}"; return; }
+    uintptr_t blk = 0;
+    std::string name = block_name_at(bs, x, y, z, &blk);
+    char b[384];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"x\":%d,\"y\":%d,\"z\":%d,\"block\":\"0x%llx\",\"name\":\"%s\","
+        "\"block_source\":\"0x%llx\"}",
+        x, y, z, (unsigned long long)blk, name.c_str(), (unsigned long long)bs);
+    gReply = b;
+}
+
 static void *lookup_block(const char *name) {
     void *reg = (void *)gCapLookup;
     if (!reg || !gBase) return nullptr;
@@ -777,16 +1619,44 @@ static void *lookup_block(const char *name) {
     return ((LookupBlock)(gBase + FORGE_BLOCK_LOOKUP_RVA))(
         reg, (void *)hsbuf, 0, 0, 0);
 }
+/* ItemRegistry::getItem(name) returns SharedPtr through the x8 hidden sret
+ * slot (WTMB-verified AAPCS64: x0=reg, x1=&outId, x2=&local, x3=name, x4=len,
+ * x8=&SharedPtr). Capturing x8 in a naked trampoline is what fixes the
+ * previous fault: the Item* is *counter, sret+8 is NOT part of the sret. */
+extern "C" {
+__attribute__((visibility("hidden"))) void *gGetItemTarget = nullptr;
+__attribute__((visibility("hidden"))) void *gGetItemOut = nullptr;
+}
+__attribute__((naked)) static void call_get_item_tramp(void *, int *, int *,
+                                                      const char *, size_t) {
+    asm volatile(
+        "adrp x8, :got:gGetItemOut\n"
+        "ldr x8, [x8, :got_lo12:gGetItemOut]\n"
+        "ldr x8, [x8]\n"          // x8 = &SharedPtr sret slot
+        "adrp x9, :got:gGetItemTarget\n"
+        "ldr x9, [x9, :got_lo12:gGetItemTarget]\n"
+        "ldr x9, [x9]\n"         // x9 = ItemRegistry::getItem
+        "br x9\n" ::: "memory");
+}
+static bool valid_item_ptr(void *item) {
+    if (!item || !in_maps((uintptr_t)item, 8, "r", nullptr)) return false;
+    return lib_data_ptr(*(uintptr_t *)item);  // vtable lives in .data.rel.ro
+}
+static std::atomic<uintptr_t> gItemDbgCounter{0}, gItemDbgPtr{0}, gItemDbgVt{0};
 static void *lookup_item(const char *name, int *out_id) {
     void *reg = (void *)gCapItem;
     if (!reg || !gBase) return nullptr;
-    int id = 0;
-    using GetItem = WeakPtrRaw (*)(void *, int *, void *, const char *, size_t);
-    WeakPtrRaw wp = ((GetItem)(gBase + FORGE_REGISTER_ITEM_RVA))(
-        reg, &id, nullptr, name, strlen(name));
+    int outId = 0, local = 0;
+    WeakPtrRaw wp{};
+    gGetItemTarget = (void *)(gBase + FORGE_REGISTER_ITEM_RVA);
+    gGetItemOut = &wp;
+    call_get_item_tramp(reg, &outId, &local, name, strlen(name));
     void *item = wp.counter ? *(void **)wp.counter : nullptr;
-    if (!lib_data_ptr((uintptr_t)item)) return nullptr;
-    if (out_id) *out_id = id;
+    gItemDbgCounter.store((uintptr_t)wp.counter);
+    gItemDbgPtr.store((uintptr_t)item);
+    gItemDbgVt.store(item && in_maps((uintptr_t)item, 8, "r", nullptr) ? *(uintptr_t *)item : 0);
+    if (!valid_item_ptr(item)) item = nullptr;
+    if (out_id) *out_id = outId;
     return item;
 }
 static std::string hexdump(void *p, size_t n) {
@@ -800,6 +1670,276 @@ static std::string hexdump(void *p, size_t n) {
     }
     return out;
 }
+/* ---- RAM asset overlay + virtual AAsset (WTMB 1.26.66.1 pattern) --------
+ * Verified PLT RVAs: AAssetManager_open 0x13668ee0, getLength 0x13668ef0,
+ * read 0x13668f00, getLength64 0x1366bd50, close 0x1366bd60, seek64 0x1366bd70.
+ * Overlay keys: "<asset path>" replaces a whole file, or
+ * "<archive path>!/<entry name>" splices one entry inside a .brarchive.
+ * .brarchive layout (verified offline): 16B header (magic 0x267052a0b125277d,
+ * count u32@8, version u32@12), count x 256B entries (name_len u8@0, name@1,
+ * data_offset u32@248, data_len u32@252), data base = 16+256*count. */
+struct VirtualAsset {
+    std::vector<uint8_t> data;
+    size_t pos = 0;
+    uint64_t magic = 0x4243415252415654ULL;
+};
+static std::mutex gAssetMutex;
+static std::unordered_map<std::string, std::vector<uint8_t>> gAssetOverlay;
+static std::unordered_set<VirtualAsset *> gVASet;
+static std::atomic<int> gVAActive{0};
+static std::atomic<uint64_t> gAssetHits{0}, gAssetPatched{0};
+
+using AssetOpenFn   = void *(*)(void *, const char *, int);
+using AssetReadFn   = int (*)(void *, void *, size_t);
+using AssetLenFn    = int (*)(void *);
+using AssetLen64Fn  = int64_t (*)(void *);
+using AssetSeek64Fn = int64_t (*)(void *, int64_t, int);
+using AssetCloseFn  = void (*)(void *);
+static AssetOpenFn gOrigAssetOpen = nullptr;
+static AssetReadFn gOrigAssetRead = nullptr;
+static AssetLenFn gOrigAssetLen = nullptr;
+static AssetLen64Fn gOrigAssetLen64 = nullptr;
+static AssetSeek64Fn gOrigAssetSeek64 = nullptr;
+static AssetCloseFn gOrigAssetClose = nullptr;
+
+static bool b64_decode(const std::string &in, std::vector<uint8_t> &out) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    out.clear(); int acc = 0, bits = 0;
+    for (char c : in) {
+        if (c == '=') break;
+        int v = val(c); if (v < 0) continue;
+        acc = (acc << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((uint8_t)((acc >> bits) & 0xff)); }
+    }
+    return true;
+}
+
+static bool br_rebuild(const std::vector<uint8_t> &src,
+                       const std::map<std::string, std::vector<uint8_t>> &mods,
+                       std::vector<uint8_t> &out) {
+    if (src.size() < 16) return false;
+    uint64_t magic = 0; memcpy(&magic, src.data(), 8);
+    if (magic != 0x267052a0b125277dULL) return false;
+    uint32_t cnt = 0; memcpy(&cnt, src.data() + 8, 4);
+    if (!cnt || cnt > 200000) return false;
+    size_t base = 16 + (size_t)256 * cnt;
+    if (base > src.size()) return false;
+    struct Ent { std::string name; const uint8_t *rec; const uint8_t *data; size_t len; };
+    std::vector<Ent> ents; ents.reserve(cnt + mods.size());
+    for (uint32_t i = 0; i < cnt; i++) {
+        const uint8_t *e = src.data() + 16 + (size_t)256 * i;
+        unsigned nl = e[0];
+        if (!nl) return false;
+        uint32_t off = 0, len = 0; memcpy(&off, e + 248, 4); memcpy(&len, e + 252, 4);
+        if ((size_t)off > src.size() - base || (size_t)len > src.size() - base - off)
+            return false;
+        ents.push_back({std::string((const char *)e + 1, nl), e, src.data() + base + off, len});
+    }
+    std::map<std::string, std::vector<uint8_t>> pending = mods;
+    for (auto &e : ents) {
+        auto it = pending.find(e.name);
+        if (it != pending.end()) {
+            e.rec = nullptr; e.data = it->second.data(); e.len = it->second.size();
+            pending.erase(it);
+        }
+    }
+    for (auto &kv : pending)
+        ents.push_back({kv.first, nullptr, kv.second.data(), kv.second.size()});
+    std::sort(ents.begin(), ents.end(),
+              [](const Ent &a, const Ent &b) { return a.name < b.name; });
+    size_t newCount = ents.size();
+    size_t payload = 0;
+    for (auto &e : ents) if (!e.rec) payload += e.len;
+    out.clear();
+    out.reserve(16 + 256 * newCount + (src.size() - base) + payload);
+    out.insert(out.end(), src.begin(), src.begin() + 8);
+    uint32_t nc = (uint32_t)newCount;
+    const uint8_t *nb = (const uint8_t *)&nc;
+    out.insert(out.end(), nb, nb + 4);
+    out.insert(out.end(), src.begin() + 12, src.begin() + 16);
+    size_t cursor = src.size() - base;
+    for (auto &e : ents) {
+        if (e.rec) { out.insert(out.end(), e.rec, e.rec + 256); continue; }
+        uint8_t rec[256] = {0};
+        if (e.name.size() > 255) return false;
+        rec[0] = (uint8_t)e.name.size();
+        memcpy(rec + 1, e.name.data(), e.name.size());
+        uint32_t off = (uint32_t)cursor, pl = (uint32_t)e.len;
+        memcpy(rec + 248, &off, 4); memcpy(rec + 252, &pl, 4);
+        out.insert(out.end(), rec, rec + 256);
+        cursor += e.len;
+    }
+    out.insert(out.end(), src.begin() + base, src.end());
+    for (auto &e : ents) if (!e.rec) out.insert(out.end(), e.data, e.data + e.len);
+    return true;
+}
+
+static VirtualAsset *as_va(void *a) {
+    if (!gVAActive.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(gAssetMutex);
+    auto it = gVASet.find((VirtualAsset *)a);
+    return it == gVASet.end() ? nullptr : *it;
+}
+static bool read_real_asset(void *a, std::vector<uint8_t> &out) {
+    if (!gOrigAssetLen64 || !gOrigAssetRead || !gOrigAssetSeek64) return false;
+    int64_t len = gOrigAssetLen64(a);
+    if (len <= 0 || len > (64 << 20)) return false;
+    if (gOrigAssetSeek64(a, 0, SEEK_SET) != 0) return false;
+    out.resize((size_t)len);
+    size_t total = 0;
+    while (total < (size_t)len) {
+        int got = gOrigAssetRead(a, out.data() + total, (size_t)len - total);
+        if (got <= 0) return false;
+        total += (size_t)got;
+    }
+    return true;
+}
+static void *asset_open_detour(void *mgr, const char *path, int mode) {
+    void *real = gOrigAssetOpen ? gOrigAssetOpen(mgr, path, mode) : nullptr;
+    if (!path) return real;
+    std::string p(path);
+    std::vector<uint8_t> whole;
+    std::map<std::string, std::vector<uint8_t>> brMods;
+    bool haveWhole = false;
+    {
+        std::lock_guard<std::mutex> lk(gAssetMutex);
+        auto it = gAssetOverlay.find(p);
+        if (it != gAssetOverlay.end()) { whole = it->second; haveWhole = true; }
+        std::string prefix = p + "!/";
+        for (auto &kv : gAssetOverlay)
+            if (kv.first.rfind(prefix, 0) == 0)
+                brMods[kv.first.substr(prefix.size())] = kv.second;
+    }
+    if (!haveWhole && brMods.empty()) return real;
+    gAssetHits++;
+    if (!real) return real;
+    std::vector<uint8_t> src, patched;
+    bool ok = read_real_asset(real, src);
+    if (ok) {
+        if (!brMods.empty()) ok = br_rebuild(src, brMods, patched);
+        else patched = whole;
+    }
+    if (!ok) {
+        // never hand the game a closed asset: reopen the real one
+        if (gOrigAssetClose) gOrigAssetClose(real);
+        return gOrigAssetOpen ? gOrigAssetOpen(mgr, path, mode) : nullptr;
+    }
+    if (gOrigAssetClose) gOrigAssetClose(real);
+    VirtualAsset *va = new VirtualAsset();
+    va->data = std::move(patched);
+    {
+        std::lock_guard<std::mutex> lk(gAssetMutex);
+        gVASet.insert(va);
+    }
+    gVAActive.store(1);
+    gAssetPatched++;
+    return va;
+}
+static int asset_read_detour(void *a, void *buf, size_t cnt) {
+    VirtualAsset *v = as_va(a);
+    if (!v) return gOrigAssetRead ? gOrigAssetRead(a, buf, cnt) : -1;
+    size_t n = std::min(cnt, v->data.size() - v->pos);
+    memcpy(buf, v->data.data() + v->pos, n);
+    v->pos += n;
+    return (int)n;
+}
+static int asset_len_detour(void *a) {
+    VirtualAsset *v = as_va(a);
+    return v ? (int)v->data.size() : (gOrigAssetLen ? gOrigAssetLen(a) : 0);
+}
+static int64_t asset_len64_detour(void *a) {
+    VirtualAsset *v = as_va(a);
+    return v ? (int64_t)v->data.size() : (gOrigAssetLen64 ? gOrigAssetLen64(a) : 0);
+}
+static int64_t asset_seek64_detour(void *a, int64_t off, int whence) {
+    VirtualAsset *v = as_va(a);
+    if (!v) return gOrigAssetSeek64 ? gOrigAssetSeek64(a, off, whence) : -1;
+    int64_t target = off;
+    if (whence == SEEK_CUR) target = (int64_t)v->pos + off;
+    else if (whence == SEEK_END) target = (int64_t)v->data.size() + off;
+    if (target < 0) target = 0;
+    if (target > (int64_t)v->data.size()) target = (int64_t)v->data.size();
+    v->pos = (size_t)target;
+    return target;
+}
+static void asset_close_detour(void *a) {
+    VirtualAsset *v = as_va(a);
+    if (v) {
+        {
+            std::lock_guard<std::mutex> lk(gAssetMutex);
+            gVASet.erase(v);
+            if (gVASet.empty()) gVAActive.store(0);
+        }
+        delete v;
+        return;
+    }
+    if (gOrigAssetClose) gOrigAssetClose(a);
+}
+
+static void cmd_asset(const std::string &cmd) {
+    if (cmd.rfind("asset_put ", 0) == 0) {
+        size_t p = cmd.find(' ', 10);
+        if (p == std::string::npos) {
+            gReply = "{\"ok\":false,\"error\":\"usage: asset_put PATH BASE64|@FILE\"}"; return;
+        }
+        std::string path = cmd.substr(10, p - 10), payload = cmd.substr(p + 1);
+        std::vector<uint8_t> data;
+        if (!payload.empty() && payload[0] == '@') {
+            FILE *f = fopen(payload.c_str() + 1, "rb");
+            if (!f) { gReply = "{\"ok\":false,\"error\":\"file not readable\"}"; return; }
+            fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+            if (n < 0 || n > (64 << 20)) { fclose(f); gReply = "{\"ok\":false,\"error\":\"file too large\"}"; return; }
+            data.resize((size_t)n);
+            if (n && fread(data.data(), 1, (size_t)n, f) != (size_t)n) {
+                fclose(f); gReply = "{\"ok\":false,\"error\":\"short read\"}"; return;
+            }
+            fclose(f);
+        } else b64_decode(payload, data);
+        {
+            std::lock_guard<std::mutex> lk(gAssetMutex);
+            gAssetOverlay[path] = std::move(data);
+        }
+        char b[256];
+        snprintf(b, sizeof(b), "{\"ok\":true,\"path\":\"%s\",\"entries\":%zu}",
+                 json_escape(path).c_str(), gAssetOverlay.size());
+        gReply = b; return;
+    }
+    if (cmd.rfind("asset_remove ", 0) == 0) {
+        std::string path = cmd.substr(13);
+        bool removed;
+        { std::lock_guard<std::mutex> lk(gAssetMutex); removed = gAssetOverlay.erase(path) > 0; }
+        gReply = std::string("{\"ok\":true,\"removed\":") + (removed ? "true" : "false") + "}";
+        return;
+    }
+    if (cmd.rfind("asset_list", 0) == 0) {
+        std::string out = "{\"ok\":true,\"assets\":[";
+        { std::lock_guard<std::mutex> lk(gAssetMutex);
+          bool first = true;
+          for (auto &kv : gAssetOverlay) {
+              if (!first) out += ',';
+              char b[512];
+              snprintf(b, sizeof(b), "{\"path\":\"%s\",\"bytes\":%zu}",
+                       json_escape(kv.first).c_str(), kv.second.size());
+              out += b; first = false;
+          } }
+        out += "],\"hits\":" + std::to_string(gAssetHits.load()) +
+               ",\"patched\":" + std::to_string(gAssetPatched.load()) + "}";
+        gReply = out; return;
+    }
+    if (cmd.rfind("asset_clear", 0) == 0) {
+        { std::lock_guard<std::mutex> lk(gAssetMutex); gAssetOverlay.clear(); }
+        gReply = "{\"ok\":true,\"cleared\":true}"; return;
+    }
+    gReply = "{\"ok\":false,\"error\":\"unknown asset command\"}";
+}
+
 static void *item_block(void *item) {
     if (!item || !gBase) return nullptr;
     void *b = ((void *(*)(void *))(gBase + FORGE_ITEM_GET_BLOCK_RVA))(item);
@@ -835,55 +1975,135 @@ static void cmd_inspect_live(const std::string &cmd, const char *kind) {
     if (!strcmp(kind, "item")) {
         int id = -1;
         void *item = lookup_item(name, &id);
-        if (!item) { gReply = "{\"ok\":false,\"error\":\"live ItemRegistry lookup failed\"}"; return; }
+        if (!item) {
+            char e[512];
+            snprintf(e, sizeof(e),
+                "{\"ok\":false,\"error\":\"live ItemRegistry lookup failed\","
+                "\"item_reg\":\"0x%llx\",\"counter\":\"0x%llx\","
+                "\"raw\":\"0x%llx\",\"raw_vt\":\"0x%llx\"}",
+                (unsigned long long)gCapItem,
+                (unsigned long long)gItemDbgCounter.load(),
+                (unsigned long long)gItemDbgPtr.load(),
+                (unsigned long long)gItemDbgVt.load());
+            gReply = e; return;
+        }
         void *blk = item_block(item);
+        void *blk138 = nullptr;
+        if (in_maps((uintptr_t)item + 0x138, 8, "r", nullptr))
+            blk138 = *(void **)((char *)item + 0x138);
         uintptr_t v = *(uintptr_t *)item;
-        char b[1024];
+        char b[1400];
         snprintf(b, sizeof(b),
             "{\"ok\":true,\"kind\":\"Item\",\"name\":\"%s\","
             "\"ptr\":\"0x%llx\",\"vptr\":\"0x%llx\",\"vtable_rva\":\"0x%llx\","
-            "\"item_id\":%d,\"block_ptr\":\"0x%llx\",\"hex\":\"%s\"}",
+            "\"item_id\":%d,\"block_ptr\":\"0x%llx\",\"block_138\":\"0x%llx\",\"hex\":\"%s\"}",
             name, (unsigned long long)item, (unsigned long long)v,
             (unsigned long long)(v - gBase), id,
-            (unsigned long long)blk, hexdump(item, 96).c_str());
+            (unsigned long long)blk, (unsigned long long)blk138,
+            hexdump(item, 96).c_str());
         gReply = b; return;
     }
     if (!strcmp(kind, "graphics")) {
-        void *blk = lookup_block(name);
-        uint16_t id = 0;
-        if (blk) memcpy(&id, (char *)blk + 0x14e, 2);
-        void *rec = nullptr;
-        if (gBase) {
-            alignas(16) unsigned char sbuf[64] = {0}, hsbuf[64] = {0};
-            using MakeStr = void (*)(void *, const char *, size_t);
-            using HashCtor = void (*)(void *, const void *);
-            using GetGraphics = void *(*)(void *, int);
-            ((MakeStr)(gBase + 0x135d4c30))((void *)sbuf, name, strlen(name));
-            ((HashCtor)(gBase + 0x134ef2c4))((void *)hsbuf, (void *)sbuf);
-            rec = ((GetGraphics)(gBase + 0xab059dc))((void *)hsbuf, 0);
-            if (!lib_data_ptr((uintptr_t)rec) &&
-                !in_maps((uintptr_t)rec, 8, "r", nullptr)) rec = nullptr;
+        /* Verified WTMB 1.26.66.1 (0xab059dc/0xab05b14..0xab05bbc):
+         *   0x14094fd8 = std::vector<BlockGraphics*>::begin, +8 = end.
+         *   BlockGraphics: +0x00 vtable, +0x08 Block* (default permutation),
+         *   +0x10 int mBlockShape, +0x18 u16, +0x1a u8, +0x1b std::string,
+         *   +0x38 flags, size 0x78. Block+0x68 = BlockLegacy*.
+         *   BlockLegacy+0xc8 = HashedString name. Read-only walk. */
+        gMapsCache = read_maps();
+        uintptr_t V = gBase ? gBase + 0x14094fd8ULL : 0;
+        void **begin = nullptr, **end = nullptr;
+        size_t count = 0;
+        if (V && cached_ok(V, 24, "r")) {
+            begin = *(void ***)V; end = *(void ***)(V + 8);
+            if (begin && end && end >= begin && (uintptr_t)(end - begin) <= 0x400000)
+                count = (size_t)(end - begin);
+            else begin = nullptr;
         }
-        char b[1024];
+        if (!strcmp(name, "*")) {
+            std::string out = "{\"ok\":true,\"kind\":\"BlockGraphicsList\",\"count\":" +
+                              std::to_string(count) + ",\"entries\":[";
+            int shown = 0;
+            for (size_t i = 0; begin && i < count && shown < 12; i++) {
+                void *g = begin[i];
+                if (!cached_ok((uintptr_t)g, 0x78, "r")) continue;
+                void *perm = *(void **)((char *)g + 8);
+                if (!cached_ok((uintptr_t)perm, 0x70, "r")) continue;
+                void *leg = *(void **)((char *)perm + 0x68);
+                if (!cached_ok((uintptr_t)leg, 0xd0, "r")) continue;
+                std::string nm = hashed_name((uintptr_t)leg + 0xc8);
+                if (shown++) out += ',';
+                char b[320];
+                snprintf(b, sizeof(b),
+                    "{\"i\":%zu,\"g\":\"0x%llx\",\"leg\":\"0x%llx\",\"name\":\"%s\"}",
+                    i, (unsigned long long)g, (unsigned long long)leg,
+                    json_escape(nm).c_str());
+                out += b;
+            }
+            out += "]}";
+            gReply = out; return;
+        }
+        for (size_t i = 0; begin && i < count; i++) {
+            void *g = begin[i];
+            if (!cached_ok((uintptr_t)g, 0x78, "r")) continue;
+            void *perm = *(void **)((char *)g + 8);
+            if (!cached_ok((uintptr_t)perm, 0x70, "r")) continue;
+            void *leg = *(void **)((char *)perm + 0x68);
+            if (!cached_ok((uintptr_t)leg, 0xd0, "r")) continue;
+            if (hashed_name((uintptr_t)leg + 0xc8) != name) continue;
+            uintptr_t vt = *(uintptr_t *)g;
+            int shape = *(int *)((char *)g + 0x10);
+            unsigned u18 = *(unsigned *)((char *)g + 0x18);
+            unsigned u1a = *(unsigned char *)((char *)g + 0x1a);
+            unsigned u38 = *(unsigned *)((char *)g + 0x38);
+            char b[2048];
+            snprintf(b, sizeof(b),
+                "{\"ok\":true,\"kind\":\"BlockGraphics\",\"name\":\"%s\","
+                "\"ptr\":\"0x%llx\",\"vptr\":\"0x%llx\",\"vtable_rva\":\"0x%llx\","
+                "\"index\":%zu,\"count\":%zu,\"block_ptr\":\"0x%llx\","
+                "\"block_legacy\":\"0x%llx\",\"mblock_shape\":%d,"
+                "\"u18\":%u,\"u1a\":%u,\"flags38\":%u,\"hex\":\"%s\"}",
+                name, (unsigned long long)g, (unsigned long long)vt,
+                (unsigned long long)(vt - gBase), i, count,
+                (unsigned long long)perm, (unsigned long long)leg, shape,
+                u18, u1a, u38, hexdump(g, 0x78).c_str());
+            gReply = b; return;
+        }
+        char b[512];
         snprintf(b, sizeof(b),
-            "{\"ok\":true,\"kind\":\"BlockGraphics\",\"name\":\"%s\","
-            "\"graphics_mgr\":\"0x%llx\",\"block_id\":%u,"
-            "\"record\":\"0x%llx\",\"mblock_shape\":\"0x%llx\",\"hex\":\"%s\"}",
-            name, (unsigned long long)gGraphicsMgr.load(), (unsigned)id,
-            (unsigned long long)rec,
-            rec && in_maps((uintptr_t)rec, 8, "r", nullptr) ?
-                (unsigned long long)(*(uintptr_t *)((char *)rec + 0x10)) : 0,
-            rec && in_maps((uintptr_t)rec, 64, "r", nullptr) ?
-                hexdump(rec, 64).c_str() : "");
+            "{\"ok\":false,\"kind\":\"BlockGraphics\",\"name\":\"%s\","
+            "\"error\":\"not found in live 0x14094fd8 vector\","
+            "\"vector\":\"0x%llx\",\"begin\":\"0x%llx\",\"end\":\"0x%llx\","
+            "\"count\":%zu}", name, (unsigned long long)V,
+            (unsigned long long)begin, (unsigned long long)end, count);
         gReply = b; return;
     }
     gReply = "{\"ok\":false,\"error\":\"unknown inspector\"}";
 }
 static void cmd_diff_structs(const std::string &cmd) {
-    unsigned long long pa, pb, pc; int len = 64;
-    if (sscanf(cmd.c_str(), "diff_structs %llx %llx %llx %d",
-               &pa, &pb, &pc, &len) < 3) {
-        gReply = "{\"ok\":false,\"error\":\"usage: diff_structs A B C [len]\"}"; return;
+    unsigned long long pa = 0, pb = 0, pc = 0; int len = 64;
+    char la[256] = "", lb[256] = "", lc[256] = "";
+    int n = sscanf(cmd.c_str(), "diff_structs %llx %llx %llx %d",
+                   &pa, &pb, &pc, &len);
+    if (n < 3) {
+        int k = sscanf(cmd.c_str(), "diff_structs %255s %255s %255s %d",
+                       la, lb, lc, &len);
+        if (k < 3) {
+            gReply = "{\"ok\":false,\"error\":\"usage: diff_structs A B C [len] "
+                     "(addresses or block names)\"}"; return;
+        }
+        void *A = lookup_block(la), *B = lookup_block(lb), *C = lookup_block(lc);
+        if (!A || !B || !C) {
+            char e[512];
+            snprintf(e, sizeof(e),
+                "{\"ok\":false,\"error\":\"block lookup failed\","
+                "\"a\":\"%s\",\"b\":\"%s\",\"c\":\"%s\","
+                "\"pa\":\"0x%llx\",\"pb\":\"0x%llx\",\"pc\":\"0x%llx\"}",
+                la, lb, lc, (unsigned long long)A, (unsigned long long)B,
+                (unsigned long long)C);
+            gReply = e; return;
+        }
+        pa = (uintptr_t)A; pb = (uintptr_t)B; pc = (uintptr_t)C;
     }
     if (len <= 0 || len > 4096) len = 64;
     if (!in_maps((uintptr_t)pa, len, "r", nullptr) ||
@@ -891,18 +2111,143 @@ static void cmd_diff_structs(const std::string &cmd) {
         !in_maps((uintptr_t)pc, len, "r", nullptr)) {
         gReply = "{\"ok\":false,\"error\":\"unreadable VMA\"}"; return;
     }
-    std::string out = "{\"ok\":true,\"len\":" + std::to_string(len) + ",\"diffs\":[";
+    char hp[64];
+    snprintf(hp, sizeof(hp), "0x%llx", pa);
+    std::string out = "{\"ok\":true,\"len\":" + std::to_string(len) +
+        ",\"a\":\"" + hp + "\",\"diffs\":[";
     unsigned char *A = (unsigned char *)pa, *B = (unsigned char *)pb, *C = (unsigned char *)pc;
-    bool first = true;
+    bool first = true; int ndiff = 0;
     for (int i = 0; i < len; i++) {
         if (C[i] == B[i] && A[i] != B[i]) {
             if (!first) out += ',';
             char b[64]; snprintf(b, sizeof(b),
                 "{\"off\":%d,\"a\":%u,\"b\":%u,\"c\":%u}", i, A[i], B[i], C[i]);
-            out += b; first = false;
+            out += b; first = false; ndiff++;
         }
     }
-    out += "]}"; gReply = out;
+    out += "],\"count\":" + std::to_string(ndiff) + "}"; gReply = out;
+}
+
+/* ---- Chest / container capture (RTTI-resolved vtables, no guessing) ----
+ * 0x907b8b4 is the open-container factory: it returns
+ * std::shared_ptr<ChestContainerManagerModel> via sret {object, control}.
+ * Vtables resolved offline from the library's own RTTI/RELA data:
+ *   ChestBlockActor          0x13e364d8 0x13e3c920 0x13e43238
+ *                            0x13e43550 0x13e43638 0x13e436c8
+ *   ChestContainerManagerModel 0x137e9a90
+ *   FillingContainer         0x13d22968 0x13d22998 0x13d23178
+ *                            0x13d44170 0x13e36828
+ */
+static constexpr uintptr_t kChestActorVts[] =
+    {0x13e364d8, 0x13e3c920, 0x13e43238, 0x13e43550, 0x13e43638, 0x13e436c8};
+static constexpr uintptr_t kChestModelVts[] = {0x137e9a90};
+static constexpr uintptr_t kFillingVts[] =
+    {0x13d22968, 0x13d22998, 0x13d23178, 0x13d44170, 0x13e36828};
+template <size_t N>
+static bool vptr_in(uintptr_t obj, const uintptr_t (&vts)[N], uintptr_t *outVt) {
+    if (!obj || !in_maps(obj, 8, "r", nullptr)) return false;
+    uintptr_t vt = *(uintptr_t *)obj;
+    if (!in_maps(vt, 8, "r", "mc")) return false;
+    for (size_t i = 0; i < N; i++)
+        if (vt == gBase + vts[i]) { if (outVt) *outVt = vt; return true; }
+    return false;
+}
+static std::atomic<uintptr_t> gChestModel{0}, gChestModelCtrl{0}, gChestArg{0};
+static void *gOrigChestFactory = nullptr;
+static void OnChestFactory(void *sret, void *a1, uint64_t b2, uint64_t b3,
+                           uint64_t b4, uint64_t b5, uint64_t b6, uint64_t b7) {
+    if (gOrigChestFactory)
+        ((void (*)(void *, void *, uint64_t, uint64_t, uint64_t, uint64_t,
+                   uint64_t, uint64_t))gOrigChestFactory)(sret, a1, b2, b3, b4, b5, b6, b7);
+    uintptr_t obj = sret && in_maps((uintptr_t)sret, 16, "r", nullptr) ? *(uintptr_t *)sret : 0;
+    uintptr_t ctrl = sret && in_maps((uintptr_t)sret, 16, "r", nullptr) ? *(uintptr_t *)((char *)sret + 8) : 0;
+    gChestModel.store(obj); gChestModelCtrl.store(ctrl); gChestArg.store((uintptr_t)a1);
+}
+/* Walk a region for an aligned pointer whose vptr is one of `vts`. */
+template <size_t N>
+static uintptr_t find_vptr_obj(uintptr_t base, size_t span, const uintptr_t (&vts)[N],
+                              size_t *outOff, uintptr_t *outVt) {
+    for (size_t off = 0; off + 8 <= span; off += 8) {
+        if (!in_maps(base + off, 8, "r", nullptr)) break;
+        uintptr_t v = *(uintptr_t *)(base + off), vt = 0;
+        if (vptr_in(v, vts, &vt)) {
+            if (outOff) *outOff = off;
+            if (outVt) *outVt = vt;
+            return v;
+        }
+    }
+    return 0;
+}
+static uintptr_t resolve_chest_actor(size_t *outOff, uintptr_t *outVt, uintptr_t *outModel) {
+    uintptr_t model = gChestModel.load();
+    if (outModel) *outModel = model;
+    if (!model || !in_maps(model, 8, "r", nullptr)) return 0;
+    return find_vptr_obj(model, 0x300, kChestActorVts, outOff, outVt);
+}
+static void cmd_inspect_block_actor() {
+    size_t off = 0; uintptr_t vt = 0, model = 0;
+    uintptr_t actor = resolve_chest_actor(&off, &vt, &model);
+    if (!actor) {
+        char b[512];
+        snprintf(b, sizeof(b),
+            "{\"ok\":false,\"error\":\"no live ChestBlockActor captured yet\","
+            "\"container_model\":\"0x%llx\",\"hint\":\"open a placed chest once\"}",
+            (unsigned long long)model);
+        gReply = b; return;
+    }
+    char b[1200];
+    uintptr_t mvt = (model && in_maps(model, 8, "r", nullptr)) ? *(uintptr_t *)model : 0;
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"kind\":\"ChestBlockActor\",\"ptr\":\"0x%llx\","
+        "\"vptr\":\"0x%llx\",\"vtable_rva\":\"0x%llx\",\"model\":\"0x%llx\","
+        "\"model_vptr\":\"0x%llx\",\"model_ctrl\":\"0x%llx\","
+        "\"model_off\":%zu,\"arg\":\"0x%llx\","
+        "\"hex\":\"%s\"}",
+        (unsigned long long)actor, (unsigned long long)vt,
+        (unsigned long long)(vt - gBase), (unsigned long long)model,
+        (unsigned long long)mvt, (unsigned long long)gChestModelCtrl.load(), off,
+        (unsigned long long)gChestArg.load(), hexdump((void *)actor, 0x100).c_str());
+    gReply = b;
+}
+static void cmd_inspect_container() {
+    size_t aoff = 0; uintptr_t avt = 0, model = 0;
+    uintptr_t actor = resolve_chest_actor(&aoff, &avt, &model);
+    if (!actor) { gReply = "{\"ok\":false,\"error\":\"no ChestBlockActor captured\"}"; return; }
+    size_t coff = 0; uintptr_t cvt = 0;
+    uintptr_t container = find_vptr_obj(actor, 0x600, kFillingVts, &coff, &cvt);
+    if (!container) { gReply = "{\"ok\":false,\"error\":\"no FillingContainer in actor\"}"; return; }
+    // Locate the mItems std::vector header: {begin,end,cap} with cap-begin =
+    // 27 * sizeof(ItemStack) (chest capacity is exactly 27 slots).
+    size_t hoff = 0, stride = 0, count = 0, capacity = 0;
+    uintptr_t hb = 0, he = 0, hc = 0;
+    for (size_t off = 0; off + 24 <= 0x400; off += 8) {
+        if (!in_maps(container + off, 24, "r", nullptr)) break;
+        uintptr_t vb = *(uintptr_t *)(container + off);
+        uintptr_t ve = *(uintptr_t *)(container + off + 8);
+        uintptr_t vc = *(uintptr_t *)(container + off + 16);
+        if (!vb || !vc || vb > ve || ve > vc) continue;
+        if (!in_maps(vb, 8, "r", nullptr) || !in_maps(vc - 8, 8, "r", nullptr)) continue;
+        uintptr_t span = vc - vb;
+        if (!span || span % 27) continue;
+        uintptr_t st = span / 27;
+        if (st < 8 || st > 512 || (st % 8)) continue;
+        if ((ve - vb) % st) continue;
+        hoff = off; stride = st; capacity = 27; count = (ve - vb) / st;
+        hb = vb; he = ve; hc = vc; break;
+    }
+    char b[1200];
+    snprintf(b, sizeof(b),
+        "{\"ok\":true,\"kind\":\"ChestContainer\",\"actor\":\"0x%llx\","
+        "\"container\":\"0x%llx\",\"container_vptr\":\"0x%llx\","
+        "\"container_vtable_rva\":\"0x%llx\",\"container_off\":%zu,"
+        "\"model\":\"0x%llx\",\"size\":%zu,\"item_stride\":%zu,"
+        "\"mItems_off\":%zu,\"mItems_begin\":\"0x%llx\",\"mItems_end\":\"0x%llx\","
+        "\"mItems_cap\":\"0x%llx\",\"items\":%zu}",
+        (unsigned long long)actor, (unsigned long long)container,
+        (unsigned long long)cvt, (unsigned long long)(cvt - gBase), coff,
+        (unsigned long long)model, capacity, stride, hoff,
+        (unsigned long long)hb, (unsigned long long)he, (unsigned long long)hc, count);
+    gReply = b;
 }
 
 static void cmd_lookup_probe(const std::string &cmd) {
@@ -1004,6 +2349,8 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("mem_search ", 0) == 0) return cmd_mem_search(cmd);
     if (cmd.rfind("mem_ptr_chain ", 0) == 0) return cmd_mem_ptr_chain(cmd);
     if (cmd.rfind("lookup_probe ", 0) == 0) return cmd_lookup_probe(cmd);
+    if (cmd.rfind("inspect_block_actor", 0) == 0) return cmd_inspect_block_actor();
+    if (cmd.rfind("inspect_container", 0) == 0) return cmd_inspect_container();
     if (cmd.rfind("inspect_block ", 0) == 0) {
         cmd_inspect_live(cmd, "block");
         if (strstr(gReply.c_str(), "\"ok\":true")) return;
@@ -1015,7 +2362,30 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("control ", 0) == 0) return cmd_control(cmd);
     if (cmd.rfind("cmd ", 0) == 0) return cmd_slash(cmd);
     if (cmd.rfind("move ", 0) == 0) return cmd_move(cmd);
+    if (cmd.rfind("look_at ", 0) == 0) return cmd_look_at(cmd);
     if (cmd.rfind("look ", 0) == 0) return cmd_look(cmd);
+    if (cmd.rfind("tp ", 0) == 0) return cmd_tp(cmd);
+    if (cmd.rfind("asset_", 0) == 0) return cmd_asset(cmd);
+    if (cmd.rfind("world_enter ", 0) == 0) return cmd_world_enter(cmd);
+    if (cmd.rfind("world_exit_touch", 0) == 0) return cmd_world_exit_touch(cmd);
+    if (cmd.rfind("world_exit", 0) == 0) return cmd_world_exit_native(cmd);
+    if (cmd.rfind("ci_state", 0) == 0) return cmd_ci_state();
+    if (cmd.rfind("lp_state", 0) == 0) return cmd_lp_state();
+    if (cmd.rfind("block_at ", 0) == 0) return cmd_block_at(cmd);
+    if (cmd.rfind("scan_blocks", 0) == 0) return cmd_scan_blocks(cmd);
+    if (cmd.rfind("lp_dump", 0) == 0) return cmd_lp_dump(cmd);
+    if (cmd.rfind("input_probe", 0) == 0) return cmd_input_probe(cmd);
+    if (cmd.rfind("lp_break ", 0) == 0) return cmd_lp_break(cmd);
+    if (cmd.rfind("lp_rot", 0) == 0) return cmd_lp_rot();
+    if (cmd.rfind("lp_look2 ", 0) == 0) return cmd_lp_look2(cmd);
+    if (cmd.rfind("lp_move_touch", 0) == 0) return cmd_lp_move_touch(cmd);
+    if (cmd.rfind("lp_look ", 0) == 0) return cmd_lp_look(cmd);
+    if (cmd.rfind("lp_move_start", 0) == 0) return cmd_lp_move_start(cmd);
+    if (cmd.rfind("lp_move_stop", 0) == 0) return cmd_lp_move_stop();
+    if (cmd.rfind("lp_place8 ", 0) == 0) return cmd_lp_place8(cmd);
+    if (cmd.rfind("lp_place ", 0) == 0) return cmd_lp_place(cmd);
+    if (cmd.rfind("open_settings", 0) == 0) return cmd_open_settings(cmd);
+    if (cmd.rfind("create_world ", 0) == 0) return cmd_create_world(cmd);
     if (cmd.rfind("resume", 0) == 0) {
         // "Resume Game" button on the 1920x1080 pause menu.
         gReply = engine_rpc("{\"action\":\"touch\",\"kind\":\"down\","
@@ -1142,6 +2512,9 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     if (a) gTickVptr.store(*(uintptr_t *)a);
     js_tick();
     drain_queue();
+    apply_move_tick();
+    apply_look_tick();
+    apply_touch_tick();
     if (gOrigTick)
         ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
                    uint64_t, uint64_t, uint64_t))gOrigTick)(a, b1, b2, b3, b4, b5, b6, b7);
@@ -1192,11 +2565,46 @@ static void *install_hooks(void *) {
                   &gOrigCapGraphics, 200);
     int r6 = hook((void *)(gBase + FORGE_BLOCK_LOOKUP_RVA), (void *)&cap_blocklookup,
                   &gOrigCapLookup, 200);
+    int h0 = hook((void *)(gBase + 0xaf68c88), (void *)&OnLp0, &gOrigLp0, 200);
+    int h1 = hook((void *)(gBase + 0xaf67298), (void *)&OnLp1, &gOrigLp1, 200);
+    int h2 = hook((void *)(gBase + 0xaf68020), (void *)&OnLp2, &gOrigLp2, 200);
+    int h3 = hook((void *)(gBase + 0xaf66d44), (void *)&OnLp3, &gOrigLp3, 200);
+    int h4 = hook((void *)(gBase + 0xaf66940), (void *)&OnLp4, &gOrigLp4, 200);
+    int h5 = hook((void *)(gBase + 0xaf668a8), (void *)&OnLp5, &gOrigLp5, 200);
+    // RAM asset overlay: hook every imported AAsset* entry point (WTMB-proven
+    // PLT stubs). Detours fall through untouched when no overlay matches.
+    int r7 = hook((void *)(gBase + 0x13668ee0), (void *)&asset_open_detour,
+                  (void **)&gOrigAssetOpen, 200);
+    int r8 = hook((void *)(gBase + 0x13668ef0), (void *)&asset_len_detour,
+                  (void **)&gOrigAssetLen, 200);
+    int r9 = hook((void *)(gBase + 0x13668f00), (void *)&asset_read_detour,
+                  (void **)&gOrigAssetRead, 200);
+    int r10 = hook((void *)(gBase + 0x1366bd50), (void *)&asset_len64_detour,
+                   (void **)&gOrigAssetLen64, 200);
+    int r11 = hook((void *)(gBase + 0x1366bd70), (void *)&asset_seek64_detour,
+                   (void **)&gOrigAssetSeek64, 200);
+    int r12 = hook((void *)(gBase + 0x1366bd60), (void *)&asset_close_detour,
+                   (void **)&gOrigAssetClose, 200);
+    int r13 = hook((void *)(gBase + 0x907b8b4), (void *)&OnChestFactory,
+                   (void **)&gOrigChestFactory, 200);
     gHooksInstalled.store(r1 == 0 && r2 == 0);
     FILE *f = fopen("/data/user/0/org.levimc.launcher/files/leviforge-host.log", "a");
-    if (f) { fprintf(f, "hooks tick=%d hud=%d base=%lx build=%s\n", r1, r2,
+    if (f) { fprintf(f, "hooks tick=%d hud=%d regblock=%d regitem=%d gfx=%d lookup=%d "
+                        "asset=%d/%d/%d/%d/%d/%d chest=%d base=%lx build=%s\n",
+                     r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13,
                      (unsigned long)gBase, FORGE_BUILD_ID); fclose(f); }
     return nullptr;
+}
+
+/* Raw bidirectional traffic log for 127.0.0.1:27404: every request line and
+ * every JSON reply is appended verbatim (mutex-guarded, one pair per block). */
+static std::mutex gTrafficLock;
+static void log_traffic(const std::string &req, const std::string &rep) {
+    std::lock_guard<std::mutex> lk(gTrafficLock);
+    FILE *f = fopen("/data/user/0/org.levimc.launcher/files/forge_traffic.log", "a");
+    if (!f) return;
+    fprintf(f, ">>> %s\n<<< %s\n", req.c_str(), rep.c_str());
+    fclose(f);
 }
 
 static void *server(void *) {
@@ -1226,6 +2634,7 @@ static void *server(void *) {
             }
             std::string reply = p->reply + "\n";
             send(c, reply.data(), reply.size(), 0);
+            log_traffic(line, p->reply);
             delete p;
         }
         close(c);
