@@ -1078,6 +1078,9 @@ LP_PROBE(5, 0xaf668a8)
 static std::atomic<uint64_t> gTickMaxUs{0};
 static std::atomic<uint64_t> gHookFps{0};
 static std::atomic<uint64_t> gEglSwapHits{0};
+static std::atomic<bool> gProbeEnabled{false};
+static std::atomic<int> gProbeX{0}, gProbeY{0}, gProbeZ{0};
+static std::atomic<bool> gProbeFound{false};
 static std::atomic<int> gSwapHookStatus{-1};
 static std::atomic<uint64_t> gOverlayDrawCalls{0};
 static std::atomic<int> gOverlayGlError{-1};
@@ -2710,6 +2713,29 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             float aspect = (vp[2] > 0 && vp[3] > 0) ? (float)vp[2] / (float)vp[3] : 16.0f / 9.0f;
             float vpm[16];
             buildViewProj(eye[0], eye[1], eye[2], rot[0], rot[1], aspect, vpm);
+            if (gProbeEnabled.load()) {
+                // Raycast the crosshair against the snapshot mirror (mutex-safe)
+                // and box the first solid block - a verifiable alignment target.
+                float yr = rot[0] * 0.0174532925f, pr = rot[1] * 0.0174532925f;
+                float cp2 = cosf(pr);
+                float dir[3] = {-sinf(yr) * cp2, -sinf(pr), cosf(yr) * cp2};
+                bool found = false;
+                int bx = 0, by = 0, bz = 0;
+                {
+                    std::lock_guard<std::mutex> lk(gSnapMutex);
+                    for (float tstep = 0.25f; tstep < 8.0f; tstep += 0.25f) {
+                        int cx = (int)floorf(eye[0] + dir[0] * tstep);
+                        int cy = (int)floorf(eye[1] + dir[1] * tstep);
+                        int cz = (int)floorf(eye[2] + dir[2] * tstep);
+                        auto it = gCoordMap.find({cx, cy, cz});
+                        if (it == gCoordMap.end()) continue;
+                        uint8_t flags = it->second.flags;
+                        if (flags & (baritone::BF_SOLID)) { bx = cx; by = cy; bz = cz; found = true; break; }
+                    }
+                }
+                gProbeX.store(bx); gProbeY.store(by); gProbeZ.store(bz);
+                gProbeFound.store(found);
+            }
             std::vector<baritone::render::Vec3> path;
             bool hasGoal, hasTarget, hasSel;
             baritone::render::BlockPos goal, target, s1, s2;
@@ -2720,24 +2746,9 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 hasTarget = gOvHasTarget; target = gOvTarget;
                 hasSel = gOvHasSel; s1 = gOvSel1; s2 = gOvSel2;
             }
-            if (path.empty()) {
-                // debug cross always in front of the eye (projection sanity)
-                float yawr = rot[0] * 0.0174532925f, pitr = rot[1] * 0.0174532925f;
-                float cp = cosf(pitr), sp = sinf(pitr);
-                float fwd[3] = {-sinf(yawr) * cp, -sp, cosf(yawr) * cp};
-                float rgt[3] = {-cosf(yawr), 0.0f, -sinf(yawr)};
-                float upv[3] = {fwd[1] * rgt[2] - fwd[2] * rgt[1],
-                               fwd[2] * rgt[0] - fwd[0] * rgt[2],
-                               fwd[0] * rgt[1] - fwd[1] * rgt[0]};
-                float cx = eye[0] + fwd[0] * 3, cy = eye[1] + fwd[1] * 3, cz = eye[2] + fwd[2] * 3;
-                for (int ax = 0; ax < 3; ax++) {
-                    for (int sgn = -1; sgn <= 1; sgn += 2) {
-                        float ex2 = cx + (ax == 0 ? sgn : 0), ey2 = cy + (ax == 1 ? sgn : 0), ez2 = cz + (ax == 2 ? sgn : 0);
-                        path.push_back(baritone::render::Vec3(cx, cy, cz));
-                        path.push_back(baritone::render::Vec3(ex2, ey2, ez2));
-                    }
-                }
-                (void)upv;
+            if (gProbeEnabled.load() && gProbeFound.load()) {
+                hasGoal = true;
+                goal = {gProbeX.load(), gProbeY.load(), gProbeZ.load()};
             }
             baritone::render::OverlaySettings os;
             os.renderPath = gSettings.getBool("renderPath", true);
@@ -4854,6 +4865,15 @@ static void handle_command(const std::string &cmd) {
         bool ok = select_hotbar_slot(slot);
         char bb[192];
         snprintf(bb, sizeof(bb), "{\"ok\":%s,\"selected\":%d}", ok ? "true" : "false", hotbar_selected());
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_probe", 0) == 0) {
+        int on = 1;
+        sscanf(cmd.c_str(), "lp_probe %d", &on);
+        gProbeEnabled.store(on != 0);
+        char bb[192];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"probe\":%s,\"block\":[%d,%d,%d]}",
+                 on ? "true" : "false", gProbeX.load(), gProbeY.load(), gProbeZ.load());
         gReply = bb; return;
     }
     if (cmd.rfind("lp_rot", 0) == 0) return cmd_lp_rot();
