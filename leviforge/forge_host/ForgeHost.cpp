@@ -1087,9 +1087,10 @@ static std::atomic<uint64_t> gOverlayDrawCalls{0};
 static std::atomic<int> gOverlayGlError{-1};
 static std::atomic<float> gOverlayNdc0{0}, gOverlayNdc1{0}, gOverlayNdc2{0};
 static std::string bt_telemetry();
+static void cmd_bs_probe();
 static void cmd_lp_state() {
     uintptr_t lp = gLocalPlayer.load();
-    if (!lp || !in_maps(lp, 0xd00, "r", nullptr)) {
+    if (!lp || !in_maps(lp, 0x20, "r", nullptr) || !in_maps(lp + 0x560, 0x110, "r", nullptr)) {
         char b[512];
         snprintf(b, sizeof(b),
             "{\"ok\":false,\"error\":\"LocalPlayer not captured\",\"lp\":\"0x%llx\","
@@ -1135,27 +1136,15 @@ static void cmd_lp_state() {
         (unsigned long long)gLpHits5.load(), (unsigned long long)gLpVt5.load());
     gReply = b;
     {
-        char tb[160];
         std::string tfrag = bt_telemetry();
         gReply.insert(gReply.size() - 1, tfrag);
-        gReply.insert(gReply.size() - 1, tb);
     }
 }
 
 /* BlockSource resolution: LocalPlayer+0x660 first, then the verified
  * ClientInstance+0x1b8 -> LevelRenderer+0x3c0 -> ClientLevel+0x20c0 chain. */
-static std::atomic<uintptr_t> gNearBlockSource{0};
 static std::atomic<uintptr_t> gClientLevelCache{0};
-static std::atomic<uintptr_t> gLastGetBlockBs{0};
 static uintptr_t resolve_block_source() {
-    // 1) The BlockSource captured from the game's own live getBlock calls
-    //    near the player (empirically the one that serves loaded chunks).
-    uintptr_t near = gNearBlockSource.load();
-    if (near && in_maps(near, 8, "r", nullptr)) {
-        uintptr_t vp = *(uintptr_t *)near;
-        for (uintptr_t c : {0x13d6e860ULL, 0x13795f08ULL})
-            if (vp - gBase == c) return near;
-    }
     uintptr_t lp = gLocalPlayer.load();
     uintptr_t bs = (lp && in_maps(lp + 0x660, 8, "r", nullptr))
         ? *(uintptr_t *)(lp + 0x660) : 0;
@@ -4927,6 +4916,7 @@ static void handle_command(const std::string &cmd) {
                  on ? "true" : "false", gProbeX.load(), gProbeY.load(), gProbeZ.load());
         gReply = bb; return;
     }
+    if (cmd.rfind("bs_probe", 0) == 0) return cmd_bs_probe();
     if (cmd.rfind("lp_rot", 0) == 0) return cmd_lp_rot();
     if (cmd.rfind("lp_look2 ", 0) == 0) return cmd_lp_look2(cmd);
     if (cmd.rfind("lp_move_touch", 0) == 0) return cmd_lp_move_touch(cmd);
@@ -5172,17 +5162,123 @@ static GoalSpec goalViewToSpec(const baritone::bt::GoalView &v) {
  * Hooks BlockSource vtable slot 2 (0x10371e7c) and logs the first calls
  * that return a NON-air block: the exact BlockSource* the game's physics
  * uses, the BlockPos args and the returned Block* + legacy name. */
-static void *gOrigGetBlockLive = nullptr;
 static std::atomic<int> gGetBlockLogged{0};
-static void *OnGetBlockLive(void *bs, void *posPtr) {
-    void *ret = ((void *(*)(void *, void *))gOrigGetBlockLive)(bs, posPtr);
-    // Ultra-light capture (hot function): a few loads + atomics only.
-    uintptr_t b = (uintptr_t)bs & 0x00FFFFFFFFFFFFFFULL;
-    gLastGetBlockBs.store(b, std::memory_order_relaxed);
-    uintptr_t lvl = *(uintptr_t *)(b + 0x28);
-    uintptr_t cl = gClientLevelCache.load(std::memory_order_relaxed);
-    if (cl && lvl == cl) gNearBlockSource.store(b, std::memory_order_relaxed);
-    return ret;
+
+
+/* ---- bs_probe: find the BlockSource that serves loaded chunks ----------
+ * Scans LocalPlayer and ClientLevel for pointers whose vptr is a
+ * BlockSource vtable, then calls slot 2 (getBlock) at the cell under the
+ * player's feet for each candidate. No hot-path hooks. */
+static void cmd_bs_probe() {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp, 0x20, "r", nullptr) || !in_maps(lp + 0x56c, 12, "r", nullptr)) {
+        gReply = "{\"ok\":false,\"error\":\"no LocalPlayer\"}"; return;
+    }
+    float pos[3];
+    memcpy(pos, (void *)(lp + 0x56c), 12);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
+    uintptr_t cl = in_maps(lp + 0x1f0, 8, "r", nullptr) ? *(uintptr_t *)(lp + 0x1f0) : 0;
+    struct Cand { uintptr_t bs; const char *chain; };
+    std::vector<Cand> cands;
+    auto scanObj = [&](uintptr_t obj, const char *label, size_t len) {
+        if (!obj || !in_maps(obj, len, "r", nullptr)) return;
+        for (size_t off = 0; off + 8 <= len; off += 8) {
+            uintptr_t v = *(uintptr_t *)(obj + off);
+            if (!v) continue;
+            uintptr_t t = v & 0x00FFFFFFFFFFFFFFULL;
+            if (!in_maps(t, 8, "r", nullptr)) continue;
+            uintptr_t vp = *(uintptr_t *)t;
+            uintptr_t vr = vp - gBase;
+            if (vr == 0x13d6e860 || vr == 0x13795f08) {
+                char *lbl = (char *)malloc(96);
+                snprintf(lbl, 96, "%s+0x%zx(vt%llx)", label, off, (unsigned long long)vr);
+                cands.push_back({t, lbl});
+            }
+        }
+    };
+    scanObj(lp, "lp", 0x2800);
+    scanObj(cl, "cl", 0x40000);
+    // Explicit deep candidates discovered by /proc scanning.
+    if (cl) {
+        if (in_maps(cl + 0x1eb40, 8, "r", nullptr)) {
+            uintptr_t v = *(uintptr_t *)(cl + 0x1eb40);
+            if (v && in_maps(v & 0x00FFFFFFFFFFFFFFULL, 8, "r", nullptr))
+                cands.push_back({v & 0x00FFFFFFFFFFFFFFULL, "cl+0x1eb40"});
+        }
+        for (int i = 0; i < 8; i++) {
+            size_t off = 0x2b7f0 + (size_t)i * 0x10;
+            if (!in_maps(cl + off, 8, "r", nullptr)) break;
+            uintptr_t v = *(uintptr_t *)(cl + off);
+            if (!v || !in_maps(v & 0x00FFFFFFFFFFFFFFULL, 8, "r", nullptr)) continue;
+            uintptr_t t = v & 0x00FFFFFFFFFFFFFFULL;
+            uintptr_t vp = *(uintptr_t *)t;
+            if (vp < gBase || vp > gBase + 0x8000000ULL) continue;
+            char *lbl = (char *)malloc(96);
+            snprintf(lbl, 96, "cl+0x%zx", off);
+            cands.push_back({t, lbl});
+        }
+    }
+    // Bounded BFS (depth 3) through heap pointers to containers such as
+    // Level's vector<unique_ptr<BlockSource>>.
+    {
+        std::vector<std::pair<uintptr_t, std::string>> queue;
+        std::unordered_set<uintptr_t> visited;
+        if (lp) queue.push_back({lp & 0x00FFFFFFFFFFFFFFULL, "lp"});
+        if (cl) queue.push_back({cl & 0x00FFFFFFFFFFFFFFULL, "cl"});
+        int scanned = 0;
+        while (!queue.empty() && scanned < 220) {
+            auto [obj, label] = queue.back();
+            queue.pop_back();
+            if (visited.count(obj)) continue;
+            visited.insert(obj);
+            scanned++;
+            size_t seenBefore = cands.size();
+            scanObj(obj, label.c_str(), 0x1000);
+            // enqueue children found in this object (heap pointers)
+            for (size_t off = 0; off + 8 <= 0x1000; off += 8) {
+                if (!in_maps(obj + off, 8, "r", nullptr)) break;
+                uintptr_t v = *(uintptr_t *)(obj + off);
+                if (!v) continue;
+                uintptr_t t = v & 0x00FFFFFFFFFFFFFFULL;
+                if (t < 0x1000000000ULL || visited.count(t)) continue;
+                if (!in_maps(t, 8, "r", nullptr)) continue;
+                // only descend into plausible heap objects with a vtable ptr
+                uintptr_t vp = *(uintptr_t *)t;
+                if (vp < gBase || vp > gBase + 0x8000000) continue;
+                if (cands.size() > seenBefore + 3) { seenBefore = cands.size(); }
+                char *lbl = (char *)malloc(128);
+                snprintf(lbl, 128, "%s+0x%zx", label.c_str(), off);
+                queue.push_back({t, lbl});
+            }
+        }
+    }
+    std::string out = "{\"ok\":true,\"feet\":[" + std::to_string(fx) + "," + std::to_string(fy) +
+                      "," + std::to_string(fz) + "],\"candidates\":[";
+    bool first = true;
+    for (auto &c : cands) {
+        if (!in_maps(c.bs, 0x50, "r", nullptr)) continue;
+        uintptr_t vt = *(uintptr_t *)c.bs;
+        uintptr_t fn = in_maps(vt + 16, 8, "r", "mc") ? *(uintptr_t *)(vt + 16) : 0;
+        if (!fn || !in_maps(fn, 4, "x", "mc")) continue;
+        struct { int x, y, z; } bp = {fx, fy - 1, fz};
+        void *blk = ((void *(*)(void *, void *))fn)((void *)c.bs, &bp);
+        std::string nm;
+        if (blk && in_maps((uintptr_t)blk, 0x70, "r", nullptr)) {
+            uintptr_t leg = *(uintptr_t *)((uintptr_t)blk + 0x68);
+            if (leg && in_maps(leg + 0xc8, 0x10, "r", nullptr)) nm = hashed_name(leg + 0xc8);
+        }
+        uintptr_t lvl = *(uintptr_t *)(c.bs + 0x28);
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "%s{\"chain\":\"%s\",\"bs\":\"0x%llx\",\"level\":\"0x%llx\",\"level_is_client\":%s,\"name\":\"%s\"}",
+                 first ? "" : ",", c.chain, (unsigned long long)c.bs,
+                 (unsigned long long)lvl,
+                 (cl && lvl == cl) ? "true" : "false", nm.c_str());
+        first = false;
+        out += buf;
+    }
+    out += "]}";
+    gReply = out;
 }
 
 static void bt_setup() {
@@ -5391,9 +5487,7 @@ static std::string bt_telemetry() {
              gCalcRunning.load() ? "true" : "false",
              gFill.done, gFill.total,
              (unsigned long long)gTickMaxUs.load(),
-             (unsigned long long)gHookFps.load(),
-             (unsigned long long)gLastGetBlockBs.load(),
-             (unsigned long long)gNearBlockSource.load());
+             (unsigned long long)gHookFps.load());
     return std::string(tb);
 }
 
@@ -5479,12 +5573,6 @@ static void *install_hooks(void *) {
                      r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13,
                      (unsigned long)gBase, FORGE_BUILD_ID); fclose(f); }
     bt_setup();
-    {
-        int rg = hook((void *)(gBase + 0x10371e7c), (void *)&OnGetBlockLive,
-                      &gOrigGetBlockLive, 200);
-        FILE *gf = fopen("/data/user/0/org.levimc.launcher/files/baritone-getblock.log", "a");
-        if (gf) { fprintf(gf, "hook getBlock r=%d\n", rg); fclose(gf); }
-    }
     return nullptr;
 }
 
