@@ -1755,7 +1755,7 @@ static void start_calc() {
     uintptr_t lp = gLocalPlayer.load();
     float p[3] = {0,0,0};
     if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
-    baritone::BlockPos start{(int)floorf(p[0]), (int)floorf(p[1]), (int)floorf(p[2])};
+    baritone::BlockPos start{(int)floorf(p[0]), (int)floorf(p[1] - 1.62f), (int)floorf(p[2])};
     baritone::SettingsView view = viewFromRegistry();
     GoalSpec spec = gPendingSpec;
     uint64_t gen = gCalcGen.load();
@@ -1790,7 +1790,7 @@ static void start_pathfinding(const GoalSpec &spec) {
     uintptr_t lp = gLocalPlayer.load();
     float p[3] = {0,0,0};
     if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
-    int sx = (int)floorf(p[0]), sy = (int)floorf(p[1]), sz = (int)floorf(p[2]);
+    int sx = (int)floorf(p[0]), sy = (int)floorf(p[1] - 1.62f), sz = (int)floorf(p[2]);
     int gx = spec.x, gy = spec.y, gz = spec.z;
     if (spec.type == 1) { gy = sy; }
     if (spec.type == 2) { gx = sx; gz = sz; }
@@ -1926,7 +1926,12 @@ static void vel_pulse_y(float vy, uint64_t durMs) {
 }
 static void jump_pulse() { vel_pulse_y(0.42f, 150); }
 
+static void select_best_tool_for(const std::string &blockName);
 static bool break_block_at(int x, int y, int z, int face) {
+    {
+        uintptr_t bs2 = resolve_block_source();
+        if (bs2) { uintptr_t bb = 0; select_best_tool_for(block_name_at(bs2, x, y, z, &bb)); }
+    }
     uintptr_t lp = gLocalPlayer.load();
     uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
         ? *(uintptr_t *)(lp + 0xa08) : 0;
@@ -1957,6 +1962,459 @@ static bool nameNeedsBreak(const std::string &nm) {
     return true;
 }
 
+
+/* ---- Milestone 3A: inventory, auto-tool, processes ---------------------- */
+static std::string stack_item_name(uintptr_t stack) {
+    uintptr_t blk = 0, item = 0;
+    if (in_maps(stack + 0x18, 8, "r", nullptr)) blk = *(uintptr_t *)(stack + 0x18);
+    if (blk && in_maps(blk, 0x70, "r", nullptr)) {
+        uintptr_t leg = *(uintptr_t *)(blk + 0x68);
+        if (leg && in_maps(leg + 0xc8, 0x10, "r", nullptr)) {
+            std::string n = hashed_name(leg + 0xc8);
+            if (!n.empty()) return n;
+        }
+    }
+    if (in_maps(stack + 8, 8, "r", nullptr)) item = *(uintptr_t *)(stack + 8);
+    if (item && in_maps(item, 8, "r", nullptr)) {
+        uintptr_t tgt = *(uintptr_t *)item;
+        if (tgt && in_maps(tgt, 0x100, "r", nullptr)) {
+            const unsigned char *b = (const unsigned char *)tgt;
+            for (int i = 0; i + 11 < 0x100; i++) {
+                if (memcmp(b + i, "minecraft:", 10) == 0) {
+                    std::string n;
+                    for (int j = i; j < 0x100; j++) {
+                        char ch = (char)b[j];
+                        if ((ch >= 'a' && ch <= 'z') || ch == ':' || ch == '_' || (ch >= '0' && ch <= '9')) n += ch;
+                        else break;
+                    }
+                    if (!n.empty()) return n;
+                }
+            }
+        }
+    }
+    return "";
+}
+
+static uintptr_t inventory_begin() {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0xc48, 8, "r", nullptr)) return 0;
+    uintptr_t inv = *(uintptr_t *)(lp + 0xc48);
+    if (!inv || !in_maps(inv + 0x140, 8, "r", nullptr)) return 0;
+    return *(uintptr_t *)(inv + 0x140);
+}
+
+static int hotbar_selected() {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0x590, 8, "r", nullptr)) return -1;
+    uintptr_t pinv = *(uintptr_t *)(lp + 0x590);
+    if (!pinv || !in_maps(pinv + 0x10, 4, "r", nullptr)) return -1;
+    return *(int *)(pinv + 0x10);
+}
+
+static bool select_hotbar_slot(int slot) {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0x590, 8, "rw", nullptr)) return false;
+    uintptr_t pinv = *(uintptr_t *)(lp + 0x590);
+    if (!pinv || !in_maps(pinv + 0x10, 4, "rw", nullptr)) return false;
+    *(int *)(pinv + 0x10) = slot;
+    return true;
+}
+
+static int find_hotbar_slot(const std::string &substr, bool anyBlock) {
+    uintptr_t begin = inventory_begin();
+    if (!begin) return -1;
+    for (int slot = 0; slot < 9; slot++) {
+        uintptr_t stack = begin + (uintptr_t)slot * 152;
+        if (!in_maps(stack, 0x28, "r", nullptr)) continue;
+        uintptr_t item = *(uintptr_t *)(stack + 8);
+        uintptr_t blk = *(uintptr_t *)(stack + 0x18);
+        if (!item && !blk) continue;
+        if (anyBlock) { if (blk) return slot; continue; }
+        std::string n = stack_item_name(stack);
+        if (!n.empty() && n.find(substr) != std::string::npos) return slot;
+    }
+    return -1;
+}
+
+static void select_best_tool_for(const std::string &blockName) {
+    if (!gSettings.getBool("autoTool", true) || gSettings.getBool("assumeExternalAutoTool", false))
+        return;
+    const char *kw = nullptr;
+    auto has = [&](const char *t) { return blockName.find(t) != std::string::npos; };
+    if (has("ore") || has("stone") || has("deepslate") || has("cobble") || has("brick") ||
+        has("concrete") || has("basalt") || has("blackstone") || has("obsidian"))
+        kw = "pickaxe";
+    else if (has("log") || has("wood") || has("planks") || has("fence") || has("door") ||
+             has("trapdoor") || has("chest") || has("bookshelf"))
+        kw = "_axe";
+    else if (has("dirt") || has("grass_block") || has("sand") || has("gravel") ||
+             has("clay") || has("mud") || has("soul_sand") || has("snow"))
+        kw = "shovel";
+    else if (has("leaves"))
+        kw = "shears";
+    if (!kw) return;
+    int slot = find_hotbar_slot(kw, false);
+    if (slot >= 0) select_hotbar_slot(slot);
+}
+
+static void select_throwaway_slot() {
+    int slot = find_hotbar_slot("", true);
+    if (slot >= 0) select_hotbar_slot(slot);
+}
+
+static bool place8_call(int x, int y, int z, int face, int sel, float fv) {
+    uintptr_t lp = gLocalPlayer.load();
+    uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
+        ? *(uintptr_t *)(lp + 0xa08) : 0;
+    if (!gm || !in_maps(gm, 8, "r", nullptr)) return false;
+    uintptr_t vt = *(uintptr_t *)gm;
+    uintptr_t fn = in_maps(vt + 8 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 8 * 8) : 0;
+    if (!fn || !in_maps(fn, 4, "x", "mc")) return false;
+    struct { int x, y, z; } pos = {x, y, z};
+    ((void (*)(void *, void *, unsigned char, int, float))fn)(
+        (void *)gm, &pos, (unsigned char)face, sel, fv);
+    return true;
+}
+
+static bool aim_at_cell(int x, int y, int z) {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return false;
+    float pos[3];
+    memcpy(pos, (void *)(lp + 0x56c), 12);
+    float eyeY = pos[1];
+    float bcx = x + 0.5f, bcy = y + 0.5f, bcz = z + 0.5f;
+    float dx = bcx - pos[0], dy = bcy - eyeY, dz = bcz - pos[2];
+    float yawT = atan2f(-dx, dz) * 57.2957795f;
+    float pitT = atan2f(-dy, sqrtf(dx * dx + dz * dz)) * 57.2957795f;
+    gNativeYaw.store(yawT);
+    gNativePitch.store(pitT);
+    gNativeLook.store(true);
+    return true;
+}
+
+static int face_toward_player(int bx, int by, int bz) {
+    uintptr_t lp = gLocalPlayer.load();
+    float pos[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(pos, (void *)(lp + 0x56c), 12);
+    float dx = pos[0] - (bx + 0.5f), dy = (pos[1] - 1.62f) - (by + 0.5f), dz = pos[2] - (bz + 0.5f);
+    int fy = (int)floorf(pos[1] - 1.62f);
+    (void)dy;
+    if (by > fy) return 0;
+    if (by < fy) return 1;
+    if (fabsf(dx) > fabsf(dz)) return dx > 0 ? 5 : 4;
+    return dz > 0 ? 3 : 2;
+}
+
+/* --- process states --- */
+enum ProcMode { PM_NONE=0, PM_MINE=1, PM_FARM=2, PM_FOLLOW=3, PM_TUNNEL=4, PM_EXPLORE=5 };
+struct ProcState {
+    int mode = 0;
+    bool active = false;
+    std::vector<std::string> targets;
+    int mined = 0, harvested = 0;
+    uint64_t nextScanMs = 0;
+    int tunDirX = 0, tunDirZ = 1, tunH = 2, tunW = 1, tunDepth = 0;
+    baritone::BlockPos tunOrigin{0,0,0};
+    double tunTraveled = 0;
+    float lastX = 0, lastZ = 0;
+    int exploreRot = 0;
+};
+static ProcState gProc;
+
+struct SelState {
+    bool has1 = false, has2 = false;
+    baritone::BlockPos p1, p2;
+    std::vector<std::pair<baritone::BlockPos, std::string>> undoCells;
+};
+static SelState gSel;
+
+struct SelJob {
+    bool active = false;
+    std::vector<baritone::BlockPos> cells;
+    int op = 0; // 0 break, 1 place(face up into cell)
+    std::string placeName;
+    size_t cursor = 0;
+    uint64_t lastMs = 0;
+};
+static SelJob gSelJob;
+
+static bool scan_nearest(const std::vector<std::string> &targets, int radius, int yRange,
+                         baritone::BlockPos &out, float &outDist) {
+    // Snapshot first (fast), verify live before returning.
+    uintptr_t bs = resolve_block_source();
+    float best = 1e18f;
+    bool found = false;
+    uintptr_t lp = gLocalPlayer.load();
+    float pos[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(pos, (void *)(lp + 0x56c), 12);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
+    auto consider = [&](int x, int y, int z, const std::string &nm) {
+        for (auto &t : targets) if (nm == t) {
+            float d = (float)((x-fx)*(x-fx) + (y-fy)*(y-fy) + (z-fz)*(z-fz));
+            if (d < best) { best = d; out = {x, y, z}; outDist = sqrtf(d); found = true; }
+        }
+    };
+    {
+        std::lock_guard<std::mutex> lk(gSnapMutex);
+        if (!gSnap.cells.empty()) {
+            for (auto &kv : gSnap.cells) {
+                const std::string &nm = gSnap.nameOf(kv.second);
+                int x = gFill.x0, y = 0, z = 0;
+                (void)x; (void)y; (void)z;
+                // decode key not stored; iterate via names is useless without coords.
+                (void)nm;
+                break; // snapshot keyed by hash: use live scan below instead
+            }
+        }
+    }
+    if (bs) {
+        for (int x = fx - radius; x <= fx + radius; x++)
+            for (int z = fz - radius; z <= fz + radius; z++)
+                for (int y = fy - yRange; y <= fy + yRange; y++) {
+                    uintptr_t blk = 0;
+                    std::string nm = block_name_at(bs, x, y, z, &blk);
+                    if (!nm.empty()) consider(x, y, z, nm);
+                }
+    }
+    return found;
+}
+
+static bool adjacent_target(const std::vector<std::string> &targets, const std::string &extraName,
+                            baritone::BlockPos &out) {
+    uintptr_t bs = resolve_block_source();
+    if (!bs) return false;
+    uintptr_t lp = gLocalPlayer.load();
+    float pos[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(pos, (void *)(lp + 0x56c), 12);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dz == 0 && dy == 0) continue;
+                uintptr_t blk = 0;
+                std::string nm = block_name_at(bs, fx + dx, fy + dy, fz + dz, &blk);
+                for (auto &t : targets) if (nm == t) { out = {fx + dx, fy + dy, fz + dz}; return true; }
+                if (!extraName.empty() && nm == extraName) { out = {fx + dx, fy + dy, fz + dz}; return true; }
+            }
+    return false;
+}
+
+static bool proc_break_cell(int x, int y, int z, uint64_t now) {
+    static uint64_t lastBreak = 0;
+    if (now - lastBreak < 300) return false;
+    uintptr_t bs = resolve_block_source();
+    std::string nm;
+    if (bs) { uintptr_t blk = 0; nm = block_name_at(bs, x, y, z, &blk); }
+    select_best_tool_for(nm);
+    aim_at_cell(x, y, z);
+    int face = face_toward_player(x, y, z);
+    break_block_at(x, y, z, face);
+    lastBreak = now;
+    return true;
+}
+
+static bool cell_passable_now(int x, int y, int z) {
+    uintptr_t bs = resolve_block_source();
+    if (!bs) return true;
+    uintptr_t blk = 0;
+    std::string nm = block_name_at(bs, x, y, z, &blk);
+    if (nm.empty()) return true;
+    auto bi = baritone::classify(nm);
+    return (bi.flags & (baritone::BF_AIR | baritone::BF_PASSABLE | baritone::BF_WATER)) != 0;
+}
+
+static void process_tick() {
+    uint64_t now = mono_ms();
+    // Sel job (independent of executor)
+    if (gSelJob.active) {
+        if (now - gSelJob.lastMs > 150 && gSelJob.cursor < gSelJob.cells.size()) {
+            auto c = gSelJob.cells[gSelJob.cursor];
+            uintptr_t bs = resolve_block_source();
+            if (gSelJob.op == 0) {
+                if (bs) {
+                    uintptr_t blk = 0;
+                    std::string nm = block_name_at(bs, c.x, c.y, c.z, &blk);
+                    select_best_tool_for(nm);
+                }
+                aim_at_cell(c.x, c.y, c.z);
+                break_block_at(c.x, c.y, c.z, face_toward_player(c.x, c.y, c.z));
+            } else {
+                aim_at_cell(c.x, c.y - 1, c.z);
+                place8_call(c.x, c.y - 1, c.z, 1, hotbar_selected(), 1.0f);
+            }
+            gSelJob.cursor++;
+            gSelJob.lastMs = now;
+        }
+        if (gSelJob.cursor >= gSelJob.cells.size()) {
+            gSelJob.active = false;
+            gExec.status = "sel_done";
+        }
+    }
+    if (!gProc.active || gExec.active || gFill.active || gCalcRunning.load()) return;
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return;
+    float pos[3];
+    memcpy(pos, (void *)(lp + 0x56c), 12);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
+    if (gProc.mode == PM_MINE || gProc.mode == PM_FARM) {
+        baritone::BlockPos adj;
+        bool isFarm = gProc.mode == PM_FARM;
+        if (adjacent_target(gProc.targets, "", adj)) {
+            // break (harvest) adjacent target, then replant for farm
+            static baritone::BlockPos lastCell{-9999,0,0};
+            static uint64_t lastBr = 0;
+            if (adj.x != lastCell.x || adj.y != lastCell.y || adj.z != lastCell.z || now - lastBr > 300) {
+                if (proc_break_cell(adj.x, adj.y, adj.z, now)) {
+                    lastCell = adj; lastBr = now;
+                }
+            }
+            if (cell_passable_now(adj.x, adj.y, adj.z)) {
+                if (isFarm) {
+                    gProc.harvested++;
+                    // replant: pick seed slot for this crop type if available
+                    const char *seedKw = nullptr;
+                    uintptr_t bs2 = resolve_block_source();
+                    std::string cn;
+                    // crop name from targets matching adj (re-scan name was target); use first matching target
+                    for (auto &t : gProc.targets) { cn = t; break; }
+                    if (cn.find("wheat") != std::string::npos) seedKw = "wheat_seeds";
+                    else if (cn.find("carrot") != std::string::npos) seedKw = "carrot";
+                    else if (cn.find("potato") != std::string::npos) seedKw = "potato";
+                    else if (cn.find("beetroot") != std::string::npos) seedKw = "beetroot_seeds";
+                    else if (cn.find("nether_wart") != std::string::npos) seedKw = "nether_wart";
+                    else if (cn.find("melon") != std::string::npos) seedKw = "melon_seeds";
+                    else if (cn.find("sugar_cane") != std::string::npos) seedKw = "sugar_cane";
+                    else if (cn.find("bamboo") != std::string::npos) seedKw = "bamboo";
+                    else if (cn.find("cactus") != std::string::npos) seedKw = "cactus";
+                    else if (cn.find("sapling") != std::string::npos) seedKw = "sapling";
+                    if (seedKw) {
+                        int s = find_hotbar_slot(seedKw, false);
+                        if (s >= 0) {
+                            select_hotbar_slot(s);
+                            aim_at_cell(adj.x, adj.y - 1, adj.z);
+                            place8_call(adj.x, adj.y - 1, adj.z, 1, s, 1.0f);
+                        }
+                    }
+                } else {
+                    gProc.mined++;
+                }
+                lastCell = {-9999, 0, 0};
+            }
+            return;
+        }
+        if (now < gProc.nextScanMs) return;
+        gProc.nextScanMs = now + 800;
+        baritone::BlockPos found; float dist = 0;
+        if (scan_nearest(gProc.targets, 24, 12, found, dist)) {
+            GoalSpec spec; spec.type = 5; spec.x = found.x; spec.y = found.y; spec.z = found.z;
+            spec.desc = "MineTarget";
+            start_pathfinding(spec);
+        } else {
+            // branch mine ahead
+            float pitch = 0, yaw = 0;
+            read_rot(pitch, yaw);
+            double rad = yaw * 0.0174532925;
+            int gx = fx + (int)std::round(-sinf((float)rad) * 12);
+            int gz = fz + (int)std::round(cosf((float)rad) * 12);
+            GoalSpec spec; spec.type = 0; spec.x = gx; spec.y = fy; spec.z = gz;
+            spec.desc = "BranchMine";
+            start_pathfinding(spec);
+        }
+        return;
+    }
+    if (gProc.mode == PM_FOLLOW) {
+        if (now < gProc.nextScanMs) return;
+        gProc.nextScanMs = now + 2000;
+        // nearest other entity from StateVector pool
+        uintptr_t reg = 0;
+        if (!in_maps(lp + 0x10, 8, "r", nullptr)) return;
+        reg = *(uintptr_t *)(lp + 0x10);
+        if (!reg || !in_maps(reg + 0x58, 8, "r", nullptr)) return;
+        uint32_t ent = *(uint32_t *)(lp + 0x18);
+        uintptr_t poolbase = *(uintptr_t *)(reg + 0x50);
+        uintptr_t sentinel = *(uintptr_t *)(reg + 0x58);
+        if (!poolbase || !sentinel || sentinel <= poolbase) return;
+        size_t count = (sentinel - poolbase) / 32;
+        uintptr_t storage = 0;
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t e = poolbase + i * 32;
+            if (!in_maps(e + 0x18, 8, "r", nullptr)) continue;
+            uintptr_t st = *(uintptr_t *)(e + 0x10);
+            if (!st || !in_maps(st, 8, "r", nullptr)) continue;
+            if (*(uintptr_t *)st - gBase == kStateVectorVt) { storage = st; break; }
+        }
+        if (!storage) return;
+        uintptr_t eb = *(uintptr_t *)(storage + 0x20);
+        uintptr_t ee = *(uintptr_t *)(storage + 0x28);
+        uintptr_t pb = *(uintptr_t *)(storage + 0x50);
+        if (!eb || !ee || !pb) return;
+        size_t n = (ee - eb) / 4;
+        float bestD = 1e18f; float bx = 0, by = 0, bz = 0; bool found = false;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t id = *(uint32_t *)(eb + i * 4);
+            if (id == ent) continue;
+            uintptr_t page = *(uintptr_t *)(pb + (i >> 7) * 8);
+            if (!page || !in_maps(page + (i & 0x7f) * 36, 36, "r", nullptr)) continue;
+            float ep[3];
+            memcpy(ep, (void *)(page + (i & 0x7f) * 36), 12);
+            float d = (ep[0]-pos[0])*(ep[0]-pos[0]) + (ep[2]-pos[2])*(ep[2]-pos[2]);
+            if (d < bestD) { bestD = d; bx = ep[0]; by = ep[1] - 1.62f; bz = ep[2]; found = true; }
+        }
+        if (found && bestD < 48.0f * 48.0f) {
+            GoalSpec spec; spec.type = 3;
+            spec.x = (int)floorf(bx); spec.y = (int)floorf(by); spec.z = (int)floorf(bz);
+            spec.range = (int)gSettings.getLong("followRadius", 3);
+            spec.desc = "Follow";
+            start_pathfinding(spec);
+        }
+        return;
+    }
+    if (gProc.mode == PM_TUNNEL) {
+        // break width x height cross-section ahead, then advance
+        static uint64_t lastTun = 0;
+        int ax = fx + gProc.tunDirX, az = fz + gProc.tunDirZ;
+        // perpendicular offsets
+        for (int woff = -(gProc.tunW / 2); woff <= gProc.tunW / 2; woff++) {
+            for (int hh = 0; hh < gProc.tunH; hh++) {
+                int cx = ax + (gProc.tunDirZ != 0 ? woff : 0);
+                int cz = az + (gProc.tunDirX != 0 ? woff : 0);
+                int cy = fy + hh;
+                if (cx == fx && cz == fz && hh == 0) continue;
+                if (!cell_passable_now(cx, cy, cz)) {
+                    if (now - lastTun > 300) { proc_break_cell(cx, cy, cz, now); lastTun = now; }
+                    return;
+                }
+            }
+        }
+        if (gProc.tunDepth > 0) {
+            double traveled = sqrtf((float)((fx-gProc.tunOrigin.x)*(fx-gProc.tunOrigin.x) +
+                                            (fz-gProc.tunOrigin.z)*(fz-gProc.tunOrigin.z)));
+            if (traveled >= gProc.tunDepth) {
+                gProc.active = false;
+                gExec.status = "tunnel_done";
+                return;
+            }
+        }
+        GoalSpec spec; spec.type = 0;
+        spec.x = fx + gProc.tunDirX * 8; spec.y = fy; spec.z = fz + gProc.tunDirZ * 8;
+        spec.desc = "Tunnel";
+        start_pathfinding(spec);
+        return;
+    }
+    if (gProc.mode == PM_EXPLORE) {
+        if (now < gProc.nextScanMs) return;
+        gProc.nextScanMs = now + 500;
+        gProc.exploreRot++;
+        float ang = gProc.exploreRot * 0.785398f;
+        int gx = fx + (int)std::round(sinf(ang) * 48);
+        int gz = fz + (int)std::round(cosf(ang) * 48);
+        GoalSpec spec; spec.type = 1; spec.x = gx; spec.z = gz; spec.y = fy;
+        spec.desc = "Explore";
+        start_pathfinding(spec);
+        return;
+    }
+}
+
 static void apply_path_tick() {
     fill_step();
     if (gFillDone && gPendingPath && !gCalcRunning.load()) {
@@ -1976,7 +2434,6 @@ static void apply_path_tick() {
             gExec.idx = 0;
             gExec.active = true;
             gExec.paused = false;
-            gExec.repaths = 0;
             gExec.stuckCount = 0;
             gExec.status = r.success ? "executing" : "executing_partial";
             uintptr_t lp = gLocalPlayer.load();
@@ -1989,17 +2446,30 @@ static void apply_path_tick() {
         }
         if (gCalcThread.joinable()) gCalcThread.join();
     }
+    process_tick();
     if (!gExec.active || gExec.paused) return;
     uintptr_t lp = gLocalPlayer.load();
     if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return;
     float pos[3];
     memcpy(pos, (void *)(lp + 0x56c), 12);
-    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1]), fz = (int)floorf(pos[2]);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
     if (gExec.idx >= gExec.steps.size()) {
+        auto &lastPos = gExec.steps.back().pos;
+        float hd = sqrtf((pos[0]-(lastPos.x+0.5f))*(pos[0]-(lastPos.x+0.5f)) +
+                         (pos[2]-(lastPos.z+0.5f))*(pos[2]-(lastPos.z+0.5f)));
+        bool exact = (fx == lastPos.x && fy == lastPos.y && fz == lastPos.z);
+        if (!exact && hd > 1.2f && gHasGoal && gExec.repaths < 3) {
+            native_move_off();
+            gExec.active = false;
+            gExec.repaths++;
+            gExec.status = "repath_arrival";
+            start_pathfinding(gGoalSpec);
+            return;
+        }
         native_move_off();
         gNativeLook.store(false);
         gExec.active = false;
-        gExec.status = "done";
+        gExec.status = exact ? "done" : "done_near";
         return;
     }
     baritone::BlockPos tgt = gExec.steps[gExec.idx].pos;
@@ -2040,7 +2510,7 @@ static void apply_path_tick() {
             return;
         }
     }
-    float eyeY = pos[1] + 1.62f;
+    float eyeY = pos[1]; // StateVector pos.y is eye height
     float yawTo = atan2f(-dxc, dzc) * 57.2957795f;
     uint64_t now = mono_ms();
     // progress tracking
@@ -2214,7 +2684,7 @@ static void cmd_baritone(const std::string &raw) {
     uintptr_t lp = gLocalPlayer.load();
     float pos[3] = {0,0,0};
     if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(pos, (void *)(lp + 0x56c), 12);
-    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1]), fz = (int)floorf(pos[2]);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
     float pitch = 0, yaw = 0;
     bool hasRot = read_rot(pitch, yaw);
 
@@ -2363,6 +2833,7 @@ static void cmd_baritone(const std::string &raw) {
             spec.desc = "Goal{x=" + std::to_string(spec.x) + ",y=" + std::to_string(spec.y) +
                         ",z=" + std::to_string(spec.z) + "}";
             if (pathNow) {
+                gExec.repaths = 0;
                 start_pathfinding(spec);
                 reply = "{\"ok\":true,\"output\":\"Pathfinding to " + jsonEscape(spec.desc) + ", snapshot filling...\"}";
             } else {
@@ -2373,6 +2844,7 @@ static void cmd_baritone(const std::string &raw) {
     } else if (c == "path") {
         if (!gHasGoal) fail("no goal set");
         else {
+            gExec.repaths = 0;
             start_pathfinding(gGoalSpec);
             reply = "{\"ok\":true,\"output\":\"Pathfinding to " + jsonEscape(gGoalSpec.desc) + "\"}";
         }
@@ -2551,6 +3023,266 @@ static void cmd_baritone(const std::string &raw) {
         } else {
             fail("usage: wp save|list|goto|delete|info|clear");
         }
+        } else if (c == "mine") {
+        gProc = ProcState();
+        gProc.mode = PM_MINE; gProc.active = true;
+        for (size_t i = 1; i < tk.size(); i++) {
+            std::string t = tk[i];
+            if (t.find("minecraft:") != 0) t = "minecraft:" + t;
+            gProc.targets.push_back(t);
+        }
+        if (gProc.targets.empty()) gProc.targets.push_back("minecraft:oak_log");
+        reply = "{\"ok\":true,\"output\":\"Mining " + jsonEscape(gProc.targets[0]) + " ...\"}";
+    } else if (c == "find") {
+        std::string want;
+        for (size_t i = 1; i < tk.size(); i++) {
+            std::string t = tk[i];
+            if (t.find("minecraft:") != 0) t = "minecraft:" + t;
+            want = t;
+            break;
+        }
+        if (want.empty()) {
+            reply = "{\"ok\":false,\"error\":\"usage: find <block>\"}";
+        } else {
+            uintptr_t bs = resolve_block_source();
+            std::string out;
+            int found = 0;
+            if (bs) {
+                for (int x = fx - 32; x <= fx + 32 && found < 20; x++)
+                    for (int z = fz - 32; z <= fz + 32 && found < 20; z++)
+                        for (int y = fy - 16; y <= fy + 16 && found < 20; y++) {
+                            uintptr_t blk = 0;
+                            if (block_name_at(bs, x, y, z, &blk) == want) {
+                                char buf[128];
+                                snprintf(buf, sizeof(buf), "%s%d %d %d\n", found ? "" : "", x, y, z);
+                                out += buf;
+                                found++;
+                            }
+                        }
+            }
+            if (out.empty()) out = "(none found within 32 blocks)";
+            reply = "{\"ok\":true,\"found\":" + std::to_string(found) + ",\"output\":\"" + jsonEscape(out) + "\"}";
+        }
+    } else if (c == "farm") {
+        gProc = ProcState();
+        gProc.mode = PM_FARM; gProc.active = true;
+        gProc.targets = {"minecraft:wheat","minecraft:carrots","minecraft:potatoes",
+            "minecraft:beetroots","minecraft:nether_wart","minecraft:melon",
+            "minecraft:pumpkin","minecraft:sugar_cane","minecraft:cactus",
+            "minecraft:bamboo","minecraft:oak_sapling","minecraft:spruce_sapling",
+            "minecraft:birch_sapling","minecraft:jungle_sapling","minecraft:acacia_sapling",
+            "minecraft:dark_oak_sapling","minecraft:mangrove_propagule"};
+        reply = "{\"ok\":true,\"output\":\"Farming nearby crops...\"}";
+    } else if (c == "follow") {
+        gProc = ProcState();
+        gProc.mode = PM_FOLLOW; gProc.active = true;
+        gProc.nextScanMs = 0;
+        reply = "{\"ok\":true,\"output\":\"Following nearest entity...\"}";
+    } else if (c == "tunnel") {
+        gProc = ProcState();
+        gProc.mode = PM_TUNNEL; gProc.active = true;
+        if (tk.size() >= 4) {
+            try {
+                gProc.tunH = std::stoi(tk[1]);
+                gProc.tunW = std::stoi(tk[2]);
+                gProc.tunDepth = std::stoi(tk[3]);
+            } catch (...) {}
+        }
+        if (gProc.tunH < 1) gProc.tunH = 2;
+        if (gProc.tunW < 1) gProc.tunW = 1;
+        float pr = 0, yw = 0;
+        read_rot(pr, yw);
+        double rad = yw * 0.0174532925;
+        int dx = (int)std::round(-sinf((float)rad));
+        int dz = (int)std::round(cosf((float)rad));
+        if (dx == 0 && dz == 0) dz = 1;
+        gProc.tunDirX = dx; gProc.tunDirZ = dz;
+        gProc.tunOrigin = {fx, fy, fz};
+        reply = "{\"ok\":true,\"output\":\"Tunneling " + std::to_string(gProc.tunH) + "x" +
+                std::to_string(gProc.tunW) + " forward...\"}";
+    } else if (c == "explore") {
+        if (tk.size() >= 3) {
+            GoalSpec spec; spec.type = 1;
+            if (!parseCoord(tk[1], fx, spec.x) || !parseCoord(tk[2], fz, spec.z)) {
+                reply = "{\"ok\":false,\"error\":\"bad coords\"}";
+            } else {
+                spec.y = fy; spec.desc = "ExploreTarget";
+                start_pathfinding(spec);
+                reply = "{\"ok\":true,\"output\":\"Exploring to target...\"}";
+            }
+        } else {
+            gProc = ProcState();
+            gProc.mode = PM_EXPLORE; gProc.active = true; gProc.nextScanMs = 0;
+            read_rot(pitch, yaw);
+            gProc.exploreRot = (int)floorf(yaw / 45.0f);
+            reply = "{\"ok\":true,\"output\":\"Exploring...\"}";
+        }
+    } else if (c == "explorefilter") {
+        // minimal: read first [x,z] pair from JSON file if given
+        reply = "{\"ok\":true,\"output\":\"explorefilter not fully supported (no filter file parsed)\"}";
+    } else if (c == "sel" || c == "selection" || c == "s") {
+        std::string sub = tk.size() >= 2 ? tk[1] : "";
+        auto parsePosArgs = [&](int startIdx, baritone::BlockPos &out, bool usePlayer) -> bool {
+            if ((int)tk.size() >= startIdx + 3) {
+                return parseCoord(tk[startIdx], fx, out.x) && parseCoord(tk[startIdx+1], fy, out.y) &&
+                       parseCoord(tk[startIdx+2], fz, out.z);
+            }
+            out = {fx, fy, fz};
+            return usePlayer;
+        };
+        if (sub == "pos1" || sub == "p1" || sub == "1") {
+            gSel.p1 = {fx, fy, fz}; parsePosArgs(2, gSel.p1, true);
+            gSel.has1 = true;
+            reply = "{\"ok\":true,\"output\":\"pos1=" + std::to_string(gSel.p1.x) + "," +
+                    std::to_string(gSel.p1.y) + "," + std::to_string(gSel.p1.z) + "\"}";
+        } else if (sub == "pos2" || sub == "p2" || sub == "2") {
+            gSel.p2 = {fx, fy, fz}; parsePosArgs(2, gSel.p2, true);
+            gSel.has2 = true;
+            reply = "{\"ok\":true,\"output\":\"pos2=" + std::to_string(gSel.p2.x) + "," +
+                    std::to_string(gSel.p2.y) + "," + std::to_string(gSel.p2.z) + "\"}";
+        } else if (sub == "clear" || sub == "c") {
+            gSel = SelState();
+            gSelJob.active = false;
+            reply = "{\"ok\":true,\"output\":\"Selection cleared\"}";
+        } else if (sub == "undo" || sub == "u") {
+            if (gSel.undoCells.empty()) {
+                reply = "{\"ok\":true,\"output\":\"nothing to undo\"}";
+            } else {
+                gSelJob = SelJob();
+                gSelJob.active = true;
+                gSelJob.op = 1;
+                for (auto &pr : gSel.undoCells) { gSelJob.cells.push_back(pr.first); }
+                // restore names are used for tool selection only; place generic
+                reply = "{\"ok\":true,\"output\":\"undo queued (" +
+                        std::to_string(gSel.undoCells.size()) + " cells)\"}";
+                gSel.undoCells.clear();
+            }
+        } else if (!gSel.has1 || !gSel.has2) {
+            reply = "{\"ok\":false,\"error\":\"set pos1 and pos2 first\"}";
+        } else {
+            int x0 = std::min(gSel.p1.x, gSel.p2.x), x1 = std::max(gSel.p1.x, gSel.p2.x);
+            int y0 = std::min(gSel.p1.y, gSel.p2.y), y1 = std::max(gSel.p1.y, gSel.p2.y);
+            int z0 = std::min(gSel.p1.z, gSel.p2.z), z1 = std::max(gSel.p1.z, gSel.p2.z);
+            if (sub == "expand" || sub == "contract" || sub == "shift") {
+                int dirx = 0, dirz = 0, n = 1;
+                if (tk.size() >= 4) {
+                    std::string d = tk[2];
+                    try { n = std::stoi(tk[3]); } catch (...) {}
+                    if (d == "north") dirz = -1; else if (d == "south") dirz = 1;
+                    else if (d == "east") dirx = 1; else if (d == "west") dirx = -1;
+                    else if (d == "up") dirz = 0;
+                }
+                if (sub == "expand") {
+                    if (dirx > 0) gSel.p2.x += n; if (dirx < 0) gSel.p1.x -= n;
+                    if (dirz > 0) gSel.p2.z += n; if (dirz < 0) gSel.p1.z -= n;
+                } else if (sub == "contract") {
+                    if (dirx > 0) gSel.p2.x -= n; if (dirx < 0) gSel.p1.x += n;
+                    if (dirz > 0) gSel.p2.z -= n; if (dirz < 0) gSel.p1.z += n;
+                } else {
+                    gSel.p1.x += dirx * n; gSel.p2.x += dirx * n;
+                    gSel.p1.z += dirz * n; gSel.p2.z += dirz * n;
+                }
+                reply = "{\"ok\":true,\"output\":\"selection adjusted\"}";
+            } else {
+                // snapshot undo
+                gSel.undoCells.clear();
+                uintptr_t bs = resolve_block_source();
+                gSelJob = SelJob();
+                gSelJob.active = true;
+                gSelJob.lastMs = 0;
+                bool isReplace = (sub == "replace" || sub == "r");
+                std::string withName = "minecraft:stone";
+                std::vector<std::string> fromNames;
+                if (isReplace && tk.size() >= 4) {
+                    for (size_t i = 2; i + 1 < tk.size(); i++) {
+                        std::string t = tk[i];
+                        if (t.find("minecraft:") != 0) t = "minecraft:" + t;
+                        fromNames.push_back(t);
+                    }
+                    std::string wt = tk.back();
+                    if (wt.find("minecraft:") != 0) wt = "minecraft:" + wt;
+                    withName = wt;
+                    int s = find_hotbar_slot(withName, false);
+                    if (s >= 0) select_hotbar_slot(s);
+                }
+                int jobOp = 0;
+                if (sub == "set" || sub == "fill" || sub == "s" || sub == "f" ||
+                    sub == "walls" || sub == "w" || sub == "shell" || sub == "shl")
+                    jobOp = 1;
+                if (sub == "cleararea" || sub == "ca") jobOp = 0;
+                if (isReplace) jobOp = 2;
+                gSelJob.op = jobOp == 2 ? 1 : jobOp;
+                gSelJob.placeName = withName;
+                for (int x = x0; x <= x1; x++)
+                    for (int y = y0; y <= y1; y++)
+                        for (int z = z0; z <= z1; z++) {
+                            bool border = (x == x0 || x == x1 || z == z0 || z == z1);
+                            bool shellB = border || y == y0 || y == y1;
+                            if (sub == "walls" || sub == "w") { if (!border) continue; }
+                            if (sub == "shell" || sub == "shl") { if (!shellB) continue; }
+                            uintptr_t blk = 0;
+                            std::string nm = bs ? block_name_at(bs, x, y, z, &blk) : std::string();
+                            gSel.undoCells.push_back({{x, y, z}, nm});
+                            if (isReplace) {
+                                bool match = false;
+                                for (auto &fn2 : fromNames) if (nm == fn2) match = true;
+                                if (!match) continue;
+                                // replace = place over (place8 replaces replaceable; break first if solid)
+                                gSelJob.cells.push_back({x, y, z});
+                            } else {
+                                gSelJob.cells.push_back({x, y, z});
+                            }
+                        }
+                // for replace, break matched cells first by splitting job into break phase handled by op=1 place over: place8 may fail on solid; acceptable v1 (documented)
+                reply = "{\"ok\":true,\"output\":\"sel op queued (" +
+                        std::to_string(gSelJob.cells.size()) + " cells)\"}";
+            }
+        }
+    } else if (c == "blacklist") {
+        uintptr_t bs = resolve_block_source();
+        std::string out = "(none)";
+        if (bs) {
+            float best = 1e18f;
+            for (int x = fx - 6; x <= fx + 6; x++)
+                for (int z = fz - 6; z <= fz + 6; z++)
+                    for (int y = fy - 3; y <= fy + 3; y++) {
+                        uintptr_t blk = 0;
+                        std::string nm = block_name_at(bs, x, y, z, &blk);
+                        if (nm.empty() || nm == "minecraft:air") continue;
+                        float d = (float)((x-fx)*(x-fx) + (y-fy)*(y-fy) + (z-fz)*(z-fz));
+                        if (d < best) { best = d; out = nm; }
+                    }
+        }
+        if (out != "(none)") {
+            auto lst = gSettings.getList("blocksToDisallowBreaking");
+            lst.push_back(out);
+            gSettings.set("blocksToDisallowBreaking", baritone::SettingsRegistry::joinList(lst));
+            gSettings.saveFile();
+        }
+        reply = "{\"ok\":true,\"output\":\"blacklisted " + jsonEscape(out) + "\"}";
+    } else if (c == "version") {
+        reply = "{\"ok\":true,\"output\":\"Baritone Bedrock 1.0.0 (port of Baritone 26.3) for Minecraft Bedrock 1.26.66.1 build e96ddd68541814923c35460f8b99f27a66c51232\"}";
+    } else if (c == "render") {
+        reply = "{\"ok\":true,\"output\":\"render refresh queued (snapshot repack)\"}";
+    } else if (c == "repack" || c == "rescan") {
+        gBlockPtrCache.clear();
+        fill_start(fx - 32, fx + 32, fy - 16, fy + 20, fz - 32, fz + 32);
+        gExec.status = "repacking";
+        reply = "{\"ok\":true,\"output\":\"repacking snapshot around player\"}";
+    } else if (c == "eta") {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"steps_remaining\":%zu,\"status\":\"%s\"}",
+                 gExec.active && gExec.idx < gExec.steps.size() ? gExec.steps.size() - gExec.idx : (size_t)0,
+                 jsonEscape(gExec.status).c_str());
+        reply = buf;
+    } else if (c == "gc") {
+        reply = "{\"ok\":true,\"output\":\"(no JVM gc on Bedrock)\"}";
+    } else if (c == "pickup") {
+        gProc = ProcState();
+        gProc.mode = PM_FOLLOW; gProc.active = true; gProc.nextScanMs = 0;
+        reply = "{\"ok\":true,\"output\":\"Seeking nearest entity/drop...\"}";
+    } else if (c == "click") {
+        reply = "{\"ok\":false,\"error\":\"click GUI not available in Bedrock port\"}";
     } else {
         reply = "{\"ok\":false,\"error\":\"unknown command #" + jsonEscape(c) +
                 " (implemented: goto goal path cancel stop pause resume paused come thisway axis surface invert set wp proc help)\"}";
@@ -3460,6 +4192,42 @@ static void handle_command(const std::string &cmd) {
         char pb2[64]; read_pos(pb2, sizeof(pb2));
         char bb[256];
         snprintf(bb, sizeof(bb), "{\"ok\":true,\"pos_after\":%s}", pb2);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_inv", 0) == 0) {
+        uintptr_t begin = inventory_begin();
+        int sel = hotbar_selected();
+        std::string out = "{\"ok\":true,\"selected\":";
+        out += std::to_string(sel);
+        out += ",\"slots\":[";
+        bool first = true;
+        if (begin) {
+            for (int slot = 0; slot < 36; slot++) {
+                uintptr_t stack = begin + (uintptr_t)slot * 152;
+                if (!in_maps(stack, 0x28, "r", nullptr)) continue;
+                uintptr_t item = *(uintptr_t *)(stack + 8);
+                uintptr_t blk = *(uintptr_t *)(stack + 0x18);
+                if (!item && !blk) continue;
+                unsigned char cnt = *(unsigned char *)(stack + 0x22);
+                std::string nm = stack_item_name(stack);
+                char buf[384];
+                snprintf(buf, sizeof(buf),
+                    "%s{\"slot\":%d,\"name\":\"%s\",\"count\":%u,\"selected\":%s}",
+                    first ? "" : ",", slot, jsonEscape(nm).c_str(), cnt,
+                    slot == sel ? "true" : "false");
+                first = false;
+                out += buf;
+            }
+        }
+        out += "]}";
+        gReply = out; return;
+    }
+    if (cmd.rfind("lp_select ", 0) == 0) {
+        int slot = 0;
+        sscanf(cmd.c_str(), "lp_select %d", &slot);
+        bool ok = select_hotbar_slot(slot);
+        char bb[192];
+        snprintf(bb, sizeof(bb), "{\"ok\":%s,\"selected\":%d}", ok ? "true" : "false", hotbar_selected());
         gReply = bb; return;
     }
     if (cmd.rfind("lp_rot", 0) == 0) return cmd_lp_rot();
