@@ -57,6 +57,7 @@ struct MoveContext {
     int dirX = 0, dirZ = 0;              // horizontal step src -> dest
     int ticks = 0;
     int attempts = 0;
+    bool finalStep = false;  // true when dest is the path's final node
     uint64_t nowMs = 0;
     PlayerState ps;
     std::vector<BlockPos> breakCells_;   // filled by PathExecutor before tick()
@@ -232,8 +233,9 @@ public:
         }
         if (clear) {
             if (fp == c.dest) { st.status = MStatus::SUCCESS; return st; }
-            // overshootTraverse: lines 217-220
-            if (S.overshootTraverse) {
+            // overshootTraverse: lines 217-220 (never on the final step:
+            // strict arrival requires genuinely reaching the goal node)
+            if (S.overshootTraverse && !c.finalStep) {
                 BlockPos o1 = c.dest.offset(c.dirX, c.dirZ);
                 BlockPos o2 = o1.offset(c.dirX, c.dirZ);
                 if (fp == o1 || fp == o2) { st.status = MStatus::SUCCESS; return st; }

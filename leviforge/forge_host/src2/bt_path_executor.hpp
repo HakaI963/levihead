@@ -76,6 +76,7 @@ public:
         lastJumpMs_ = 0;
         breakAttempts_ = 0;
         stepTicks_ = 0;
+        stepStartMs_ = 0;
         sprintCarry_ = false;
         status_ = ExecStatus::RUNNING;
         detail_ = "executing";
@@ -93,7 +94,7 @@ public:
     // Main entry point -- call once per game tick from OnTick.
     ExecStatus tick(const ExecutorContext &ctx) {
         const RuntimeSettings &S = *ctx.settings;
-        if (ctx.paused) { host::stop_move(); return status_; }
+        if (ctx.paused) { host::stop_move(); stepStartMs_ = 0; return status_; }
         if (steps_.empty()) { host::stop_move(); status_ = ExecStatus::DONE; return status_; }
         if (!startInit_) { start_ = ctx.ps.feet(); startInit_ = true; }
         uint64_t now = ctx.nowMs;
@@ -122,9 +123,13 @@ public:
                 moveSrc_ = src; moveDest_ = dest;
                 move_->reset();
                 stepTicks_ = 0;
+                stepStartMs_ = now;
             }
             finalStep = (idx_ + 1 >= steps_.size());
             float radius = finalStep ? kArrivalRadius : kNodeRadius;
+            // Final approach: widen intermediate-node capture so a straight
+            // run at the goal is not held up by off-line zigzag nodes.
+            if (!finalStep && steps_.size() - idx_ <= 4) radius = 1.25f;
             int yTol = (ctx.ps.inWater || ctx.ps.inLava) ? 3 : 1;
             horiz = ctx.ps.flatDist(dest.x, dest.z);
             BlockPos fp = ctx.ps.feet();
@@ -137,9 +142,15 @@ public:
             }
             break;
         }
+        if (!stepStartMs_) stepStartMs_ = now;
         ++stepTicks_;
 
-        if (stepTicks_ > S.movementTimeoutTicks) {
+        // Wall-clock step timeout: this executor ticks at the host OnTick
+        // rate (~660 Hz), not Java's 20 Hz, so counting ticks against
+        // movementTimeoutTicks fired after ~0.15 s and forced constant
+        // NEEDS_REPATH/refill churn. One Java tick = 50 ms.
+        if (stepStartMs_ &&
+            now - stepStartMs_ > (uint64_t)std::max(1L, S.movementTimeoutTicks) * 50ULL) {
             host::stop_move();
             status_ = ExecStatus::NEEDS_REPATH;
             detail_ = "movement_timeout";
@@ -153,6 +164,11 @@ public:
             lastProgressMs_ = now;
             stuckSinceMs_ = 0;
             breakAttempts_ = 0;
+            // Accumulate progress from the last recorded point. At the
+            // host OnTick rate (~660 Hz) per-tick motion is ~0.007 blocks,
+            // so measuring per-tick deltas never registered progress and
+            // anti-wedge fired during normal movement.
+            lastX_ = ctx.ps.x; lastZ_ = ctx.ps.z;
         }
         if (lastX_ == 1e30) { lastX_ = ctx.ps.x; lastZ_ = ctx.ps.z; lastProgressMs_ = now; }
         if (now - lastProgressMs_ > (uint64_t)S.primaryTimeoutMS) {
@@ -165,6 +181,7 @@ public:
         mc.dirX = (dest.x > src.x) - (dest.x < src.x);
         mc.dirZ = (dest.z > src.z) - (dest.z < src.z);
         mc.ticks = stepTicks_;
+        mc.finalStep = finalStep;
         mc.nowMs = now;
         mc.ps = ctx.ps;
         mc.breakCells_ = move_->breakCells(mc);
@@ -198,7 +215,6 @@ public:
         if (stuckSinceMs_ != 0 && now - stuckSinceMs_ > (uint64_t)S.primaryTimeoutMS)
             antiWedge(ctx, S, dest, now);
 
-        lastX_ = ctx.ps.x; lastZ_ = ctx.ps.z;
         return status_;
     }
 
@@ -216,6 +232,7 @@ private:
     uint64_t lastRightClickMs_ = 0, lastJumpMs_ = 0;
     double lastX_ = 1e30, lastZ_ = 1e30;
     int breakAttempts_ = 0, stepTicks_ = 0;
+    uint64_t stepStartMs_ = 0;
     bool sprintCarry_ = false;
 
     void advance(uint64_t now) {
@@ -223,6 +240,7 @@ private:
         ++idx_;
         move_.reset();
         stepTicks_ = 0;
+        stepStartMs_ = now;
         last_ = MovementState{};
         lastX_ = 1e30; lastZ_ = 1e30;
         lastProgressMs_ = now;
@@ -312,7 +330,21 @@ private:
                      BlockPos dest, bool finalStep, float horiz) {
         // Look-ahead target: blend toward the next node while close to this one.
         double tx = dest.x + 0.5, tz = dest.z + 0.5;
-        if (lookaheadWeight > 0.0f && idx_ + 1 < steps_.size() && horiz < 1.5f) {
+        // Final approach (last nodes, same Y): steer straight at the goal
+        // center instead of chasing zigzag diagonal nodes, which caused a
+        // wide spiral overshoot at the end of flat runs.
+        bool finalApproach = false;
+        if (!steps_.empty() && steps_.size() - idx_ <= 4) {
+            finalApproach = true;
+            for (size_t i = idx_; i < steps_.size(); i++)
+                if (steps_[i].pos.y != dest.y) { finalApproach = false; break; }
+            if (finalApproach) {
+                tx = steps_.back().pos.x + 0.5;
+                tz = steps_.back().pos.z + 0.5;
+            }
+        }
+        if (!finalApproach && lookaheadWeight > 0.0f && idx_ + 1 < steps_.size() &&
+            steps_.size() - idx_ > 3 && horiz < 1.5f) {
             BlockPos nxt = steps_[idx_ + 1].pos;
             tx = tx * (1.0 - lookaheadWeight) + (nxt.x + 0.5) * lookaheadWeight;
             tz = tz * (1.0 - lookaheadWeight) + (nxt.z + 0.5) * lookaheadWeight;

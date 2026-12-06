@@ -201,7 +201,7 @@ class MineProcess final : public IProcess {
         const RuntimeSettings &S = lastS_;
         std::vector<BlockPos> cands;
         for (auto p : locations_)
-            if (p.x == fp.x && p.z == fp.z && p.y >= fp.y &&
+            if (p.x == fp.x && p.z == fp.z && p.y >= fp.y - 1 &&
                 !is_air_name(host::block_name(p.x, p.y, p.z))) cands.push_back(p);
         if (cands.empty()) return false;
         auto it = std::min_element(cands.begin(), cands.end(), [&](const BlockPos &a, const BlockPos &b) {
@@ -215,7 +215,11 @@ class MineProcess final : public IProcess {
         size_t start = 0;
         while (true) {
             size_t p = targets_.find(',', start);
-            names.push_back(targets_.substr(start, p == std::string::npos ? p : p - start));
+            // Snapshot names are fully qualified ("minecraft:grass_block");
+            // normalize prefix-less targets so the host scan can match.
+            std::string nm = targets_.substr(start, p == std::string::npos ? p : p - start);
+            if (nm.find(':') == std::string::npos) nm = "minecraft:" + nm;
+            names.push_back(nm);
             if (p == std::string::npos) break;
             start = p + 1;
         }
@@ -283,25 +287,39 @@ public:
     bool command(const std::vector<std::string> &args, std::string &reply,
                  ProcessContext &) override {
         if (args.empty() || args[0] != "mine") return false;
+        host::log("[minecmd] entry");
         std::string blocks;
         int qty = 0;
         size_t i = 1;
         if (i < args.size()) {
-            // last numeric arg is the quantity (Java MineCommand arg parsing)
-            try {
-                size_t last = args.size() - 1;
-                qty = std::stoi(args[last]);
-                if (i <= last - 1) { for (size_t k = i; k < last; k++) blocks += (k > i ? "," : "") + args[k]; i = last + 1; }
-                else i = last;
-            } catch (...) { qty = 0; }
+            // last numeric arg is the quantity (Java MineCommand arg parsing).
+            // NOTE: std::stoi's exception allocation path abort-triggered in
+            // production (Scudo); parse with strtol (no exceptions) instead.
+            size_t last = args.size() - 1;
+            host::log("[minecmd] before parse last=" + std::to_string(last));
+            {
+                const std::string &ls = args[last];
+                char *endp = nullptr;
+                long v = std::strtol(ls.c_str(), &endp, 10);
+                host::log("[minecmd] after strtol");
+                if (endp && endp != ls.c_str() && *endp == '\0') {
+                    qty = (int)v;
+                    if (i <= last - 1) { for (size_t k = i; k < last; k++) blocks += (k > i ? "," : "") + args[k]; i = last + 1; }
+                    else i = last;
+                }
+            }
+            host::log("[minecmd] after stoi-block");
         }
         if (blocks.empty())
-            for (; i < args.size(); i++) blocks += (i > 1 ? "," : "") + args[i];
+            for (; i < args.size(); i++) { host::log("[minecmd] append i=" + std::to_string(i)); blocks += (i > 1 ? "," : "") + args[i]; }
+        host::log("[minecmd] after parse blocks=" + blocks);
         if (blocks.empty()) { reply = "Usage: mine <block> [quantity]"; return true; }
         targets_ = blocks; quantity_ = qty;
         locations_.clear(); blacklist_.clear(); dropped_.clear(); loiter_.clear();
         tickCounter_ = 0; originSet_ = false; goals_.reset();
+        host::log("[minecmd] before reply assign");
         reply = "Mining " + blocks + (qty ? " (" + std::to_string(qty) + ")" : "");
+        host::log("[minecmd] after reply assign");
         return true;
     }
 
@@ -342,7 +360,7 @@ public:
             if (ctx.nowMs > it->second) it = loiter_.erase(it); else ++it;
 
         // periodic world rescan (:180-191)
-        long interval = S.mineGoalUpdateInterval;
+        long interval = S.mineGoalUpdateInterval * 33;  // host tick ~= 660 Hz vs Java 20 Hz
         if (interval != 0 && (tickCounter_++ % interval) == 0) refresh(ctx);
 
         // direct break (:223-249)
@@ -350,7 +368,7 @@ public:
         if (reachableTargetMine()) {
             BlockPos fp = ctx.ps.feet();
             for (auto p : locations_) {
-                if (p.x != fp.x || p.z != fp.z || p.y < fp.y) continue;
+                if (p.x != fp.x || p.z != fp.z || p.y < fp.y - 1) continue;
                 if (is_air_name(host::block_name(p.x, p.y, p.z))) continue;
                 if (!host::reachable(p.x, p.y, p.z, 4.5f)) continue;
                 float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, p.x + 0.5, ctx.ps.y, p.z + 0.5);
@@ -494,7 +512,7 @@ public:
     PathingCommand tick(ProcessContext &ctx) override {
         if (!active_) return {};
         const RuntimeSettings &S = ctx.s();
-        long interval = S.mineGoalUpdateInterval;
+        long interval = S.mineGoalUpdateInterval * 33;  // host tick ~= 660 Hz vs Java 20 Hz
         if (interval != 0 && (tickCounter_++ % interval) == 0) refresh(ctx);
         if (found_.empty()) return PathingCommand(nullptr, PCType::REQUEST_PAUSE);
 
@@ -849,7 +867,7 @@ public:
     PathingCommand tick(ProcessContext &ctx) override {
         if (target_.empty()) return {};
         const RuntimeSettings &S = ctx.s();
-        long interval = S.mineGoalUpdateInterval;
+        long interval = S.mineGoalUpdateInterval * 33;  // host tick ~= 660 Hz vs Java 20 Hz
         if (interval != 0 && (tickCounter_++ % interval) == 0) {
             std::vector<std::string> n = {target_};
             auto rows = parseScan(host::scan_blocks(n, ctx.ps.feet().x, ctx.ps.feet().y,

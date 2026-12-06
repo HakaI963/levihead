@@ -334,8 +334,13 @@ private:
     }
     static bool processCommand(ProcessManager &pm, const std::vector<std::string> &args,
                                ProcessContext &pc, std::string &reply) {
-        for (IProcess *p : pm.registered())
-            if (p->command(args, reply, pc)) return true;
+        for (IProcess *p : pm.registered()) {
+            host::log("[pc] try " + p->displayName(pc) + " args0=" + (args.empty() ? std::string("<empty>") : args[0]));
+            if (p->command(args, reply, pc)) {
+                host::log("[pc] matched");
+                return true;
+            }
+        }
         return false;
     }
     // Host direction from applied yaw (matches ForgeHost.cpp:3370-3375 and

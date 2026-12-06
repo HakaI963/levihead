@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <ucontext.h>
@@ -292,6 +293,35 @@ static void guard_handler(int sig, siginfo_t *si, void *uctx) {
         gFaultCount++;
         quarantine_op(gGuardOp);
         gGuardActive = 0;
+        {
+            // Diagnostic dump (write(2) only; handler context).
+            char db[8192];
+            int off = snprintf(db, sizeof(db),
+                "[guard] sig=%d addr=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx op=%s self=0x%llx mcpe=0x%llx\n",
+                sig, (unsigned long long)gFault.addr, (unsigned long long)gFault.pc,
+                (unsigned long long)gFault.lr, (unsigned long long)gFault.sp,
+                gFault.op, (unsigned long long)gSelfBase, (unsigned long long)gBase);
+            if (off > 0 && off < (int)sizeof(db) - 24)
+                off += snprintf(db + off, sizeof(db) - off, "[guard] regs:");
+            for (int i = 0; i < 31 && off > 0 && off < (int)sizeof(db) - 24; i++)
+                off += snprintf(db + off, sizeof(db) - off, " x%d=0x%llx", i,
+                                (unsigned long long)gFault.regs[i]);
+            if (off > 0 && off < (int)sizeof(db) - 24)
+                off += snprintf(db + off, sizeof(db) - off, "\n[guard] stack:");
+            {
+                uintptr_t *spp = (uintptr_t *)gFault.sp;
+                for (int i = 0; i < 64 && spp && off > 0 && off < (int)sizeof(db) - 24; i++)
+                    off += snprintf(db + off, sizeof(db) - off, " 0x%llx",
+                                    (unsigned long long)spp[i]);
+            }
+            if (off > 0) {
+                if (off >= (int)sizeof(db)) off = (int)sizeof(db) - 1;
+                db[off++] = '\n';
+                int fd = open("/data/user/0/org.levimc.launcher/files/baritone-src2.log",
+                              O_WRONLY | O_CREAT | O_APPEND, 0644);
+                if (fd >= 0) { ssize_t wr = write(fd, db, (size_t)off); (void)wr; close(fd); }
+            }
+        }
         siglongjmp(gGuardJmp, 1);
     }
     chain_old(sig, si, uctx);
@@ -1144,11 +1174,40 @@ static void cmd_lp_state() {
 /* BlockSource resolution: LocalPlayer+0x660 first, then the verified
  * ClientInstance+0x1b8 -> LevelRenderer+0x3c0 -> ClientLevel+0x20c0 chain. */
 static std::atomic<uintptr_t> gClientLevelCache{0};
+static constexpr uintptr_t kBlockSourceVt = 0x13d6e860;
+static constexpr uintptr_t kDimensionVts[] = {0x137e3718, 0x137e3410, 0x137e3a20};
+
+static bool is_block_source(uintptr_t bs) {
+    return bs && in_maps(bs, 8, "r", nullptr) &&
+           *(uintptr_t *)bs == gBase + kBlockSourceVt;
+}
+
 static uintptr_t resolve_block_source() {
     uintptr_t lp = gLocalPlayer.load();
-    uintptr_t bs = (lp && in_maps(lp + 0x660, 8, "r", nullptr))
-        ? *(uintptr_t *)(lp + 0x660) : 0;
-    if (bs && in_maps(bs, 8, "r", nullptr)) return bs;
+    if (!lp || !in_maps(lp, 0x20, "r", nullptr)) return 0;
+    // Primary (empirically locked): LocalPlayer+0x1e0 -> Dimension*
+    // (Overworld/Nether/End primary vtable), Dimension+0xd0 -> BlockSource*
+    // backed by the NetworkChunkSource that holds received chunks.
+    // The old LocalPlayer+0x660 source is backed by a ChunkViewSource whose
+    // getChunk returns null, so every cell reads as the air singleton.
+    if (in_maps(lp + 0x1e0, 8, "r", nullptr)) {
+        uintptr_t dim = *(uintptr_t *)(lp + 0x1e0);
+        if (dim && in_maps(dim, 8, "r", nullptr)) {
+            uintptr_t dvt = *(uintptr_t *)dim;
+            bool isDim = false;
+            for (uintptr_t v : kDimensionVts)
+                if (dvt == gBase + v) isDim = true;
+            if (isDim && in_maps(dim + 0xd0, 8, "r", nullptr)) {
+                uintptr_t bs = *(uintptr_t *)(dim + 0xd0);
+                if (is_block_source(bs)) return bs;
+            }
+        }
+    }
+    // Fallback: the ChunkViewSource-backed pointer (kept for exotic states).
+    if (in_maps(lp + 0x660, 8, "r", nullptr)) {
+        uintptr_t bs = *(uintptr_t *)(lp + 0x660);
+        if (is_block_source(bs)) return bs;
+    }
     uintptr_t model = 0, hud = 0;
     uintptr_t ci = resolve_client_instance(&model, &hud);
     if (!ci || !in_maps(ci + 0x1b8, 8, "r", nullptr)) return 0;
@@ -1156,8 +1215,8 @@ static uintptr_t resolve_block_source() {
     if (!lr || !in_maps(lr + 0x3c0, 8, "r", nullptr)) return 0;
     uintptr_t cl = *(uintptr_t *)(lr + 0x3c0);
     if (!cl || !in_maps(cl + 0x20c0, 8, "r", nullptr)) return 0;
-    bs = *(uintptr_t *)(cl + 0x20c0);
-    return (bs && in_maps(bs, 8, "r", nullptr)) ? bs : 0;
+    uintptr_t bs = *(uintptr_t *)(cl + 0x20c0);
+    return is_block_source(bs) ? bs : 0;
 }
 
 static std::string block_name_at(uintptr_t bs, int x, int y, int z, uintptr_t *outBlk) {
@@ -1605,6 +1664,11 @@ static baritone::SettingsRegistry gSettings;
 static baritone::bt::BaritoneController *gBtPtr = nullptr;
 static bool gBtActive = false;
 static baritone::bt::PlayerState make_player_state();
+static void bt_exc_log(const char *where, const std::string &what) {
+    FILE *f = fopen("/data/user/0/org.levimc.launcher/files/baritone-src2.log", "a");
+    if (f) { fprintf(f, "[exc] %s: %s\n", where, what.c_str()); fclose(f); }
+}
+
 static baritone::bt::BaritoneController &bt() {
     if (!gBtPtr) {
         gSettings.ensureInit();
@@ -1855,6 +1919,7 @@ static void start_calc() {
     gCalcRunning.store(true);
     gCalcDone.store(false);
     gCalcThread = std::thread([copy, start, spec, view, gen]() mutable {
+      try {
         setpriority(PRIO_PROCESS, 0, 10); // never starve the 60 FPS game thread
         auto goal = makeGoal(spec);
         baritone::CalcContext ctx;
@@ -1874,6 +1939,17 @@ static void start_calc() {
             if (gen == gCalcGen.load()) { gCalcResult = std::move(r); gCalcDone.store(true); }
         }
         gCalcRunning.store(false);
+      } catch (const std::exception &e) {
+        bt_exc_log("calc", e.what());
+        std::lock_guard<std::mutex> lk(gCalcMutex);
+        if (gen == gCalcGen.load()) { gCalcResult = baritone::PathResult{}; gCalcDone.store(true); }
+        gCalcRunning.store(false);
+      } catch (...) {
+        bt_exc_log("calc", "unknown exception");
+        std::lock_guard<std::mutex> lk(gCalcMutex);
+        if (gen == gCalcGen.load()) { gCalcResult = baritone::PathResult{}; gCalcDone.store(true); }
+        gCalcRunning.store(false);
+      }
     });
 }
 
@@ -1889,6 +1965,12 @@ static void start_pathfinding(const GoalSpec &spec) {
     int gx = spec.x, gy = spec.y, gz = spec.z;
     if (spec.type == 1) { gy = sy; }
     if (spec.type == 2) { gx = sx; gz = sz; }
+    // Clamp the fill box around the start: far/unusual goals (e.g. the
+    // origin from an unhandled GoalKind) must never inflate the snapshot
+    // to millions of cells (bad_alloc abort seen via #mine fallback).
+    gx = std::max(sx - 56, std::min(sx + 56, gx));
+    gz = std::max(sz - 56, std::min(sz + 56, gz));
+    gy = std::max(sy - 24, std::min(sy + 24, gy));
     int x0 = std::min(sx, gx) - 28, x1 = std::max(sx, gx) + 28;
     int z0 = std::min(sz, gz) - 28, z1 = std::max(sz, gz) + 28;
     int y0 = std::min(sy, gy) - 10, y1 = std::max(sy, gy) + 12;
@@ -2626,8 +2708,14 @@ static baritone::render::BlockPos gOvSel1, gOvSel2;
 
 static void overlay_publish() {
     std::vector<baritone::render::Vec3> path;
-    for (auto &st : gExec.steps)
-        path.push_back(baritone::render::Vec3(st.pos.x + 0.5f, st.pos.y + 0.5f, st.pos.z + 0.5f));
+    // In src2 mode gExec.steps is an overlay-only mirror of the active
+    // path; publish it only while the src2 executor is executing so a
+    // finished/cancelled path never lingers on screen.
+    bool publishPath = !gBtActive || (gBtPtr && gBtPtr->executing());
+    if (publishPath) {
+        for (auto &st : gExec.steps)
+            path.push_back(baritone::render::Vec3(st.pos.x + 0.5f, st.pos.y + 0.5f, st.pos.z + 0.5f));
+    }
     bool hasGoal = gHasGoal;
     baritone::render::BlockPos goal{gGoalSpec.x, gGoalSpec.y, gGoalSpec.z};
     bool hasTarget = false;
@@ -2659,6 +2747,8 @@ static void mat4Mul(const float *a, const float *b, float *out) {
     for (int i = 0; i < 16; i++) out[i] = r[i];
 }
 
+static std::atomic<uintptr_t> gProjOffset{0xf74};
+
 static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitchDeg,
                           float aspect, float *out) {
     const float D2R = 0.017453292519943295f;
@@ -2682,14 +2772,84 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
         xz, yz, zz, 0,
         -(xx * ex + xy * ey + xz * ez), -(yx * ex + yy * ey + yz * ez),
         -(zx * ex + zy * ey + zz * ez), 1};
-    // perspective
-    float fovy = 70.0f * D2R, nearP = 0.05f, farP = 512.0f;
-    float f = 1.0f / tanf(fovy * 0.5f);
-    float proj[16] = {
-        f / aspect, 0, 0, 0,
-        0, f, 0, 0,
-        0, 0, (farP + nearP) / (nearP - farP), -1,
-        0, 0, (2 * farP * nearP) / (nearP - farP), 0};
+    // perspective: prefer the engine's live projection matrix from
+    // LevelRendererPlayer (validated in Python: m[11]==-1, m[15]==0,
+    // m[5] in range). Offset selectable at runtime (#render projA/projB).
+    float proj[16];
+    bool haveLive = false;
+    {
+        uintptr_t off = gProjOffset.load(std::memory_order_relaxed);
+        if (off) {
+            uintptr_t model = 0, hud = 0;
+            uintptr_t ci = resolve_client_instance(&model, &hud);
+            uintptr_t lr = 0, lrp = 0;
+            if (ci && in_maps(ci + 0x1b8, 8, "r", nullptr)) lr = *(uintptr_t *)(ci + 0x1b8);
+            if (lr && in_maps(lr, 8, "r", nullptr) &&
+                *(uintptr_t *)lr == gBase + 0x13a55af0 &&
+                in_maps(lr + 0x430, 8, "r", nullptr))
+                lrp = *(uintptr_t *)(lr + 0x430);
+            if (lrp && in_maps(lrp, 8, "r", nullptr) &&
+                *(uintptr_t *)lrp == gBase + 0x13a56340 &&
+                in_maps(lrp + off, 64, "r", nullptr)) {
+                float cand[16];
+                memcpy(cand, (void *)(lrp + off), 64);
+                if (cand[11] == -1.0f && cand[15] == 0.0f &&
+                    cand[5] > 0.8f && cand[5] < 2.5f) {
+                    for (int i = 0; i < 16; i++) proj[i] = cand[i];
+                    haveLive = true;
+                }
+            }
+        }
+    }
+    if (!haveLive) {
+        float fovy = 70.0f * D2R, nearP = 0.05f, farP = 512.0f;
+        float f = 1.0f / tanf(fovy * 0.5f);
+        float hand[16] = {
+            f / aspect, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, (farP + nearP) / (nearP - farP), -1,
+            0, 0, (2 * farP * nearP) / (nearP - farP), 0};
+        for (int i = 0; i < 16; i++) proj[i] = hand[i];
+    }
+    // Prefer the engine's own camera view: inverse of the camera-to-world
+    // matrix at LevelRendererPlayer+0x7d8 (tracks the render camera's
+    // head yaw/pitch, unlike body ActorRotation). Verified in Python:
+    // inv*camw == I and goal-box projection matches head-lookAt exactly.
+    // Falls back to the hand-built lookAt view above on any check failure.
+    {
+        uintptr_t model2 = 0, hud2 = 0;
+        uintptr_t ci2 = resolve_client_instance(&model2, &hud2);
+        uintptr_t lr2 = 0, lrp2 = 0;
+        if (ci2 && in_maps(ci2 + 0x1b8, 8, "r", nullptr)) lr2 = *(uintptr_t *)(ci2 + 0x1b8);
+        if (lr2 && in_maps(lr2, 8, "r", nullptr) &&
+            *(uintptr_t *)lr2 == gBase + 0x13a55af0 &&
+            in_maps(lr2 + 0x430, 8, "r", nullptr))
+            lrp2 = *(uintptr_t *)(lr2 + 0x430);
+        if (lrp2 && in_maps(lrp2, 8, "r", nullptr) &&
+            *(uintptr_t *)lrp2 == gBase + 0x13a56340 &&
+            in_maps(lrp2 + 0x7d8, 64, "r", nullptr)) {
+            float camw[16];
+            memcpy(camw, (void *)(lrp2 + 0x7d8), 64);
+            float l0 = sqrtf(camw[0]*camw[0] + camw[1]*camw[1] + camw[2]*camw[2]);
+            float l1 = sqrtf(camw[4]*camw[4] + camw[5]*camw[5] + camw[6]*camw[6]);
+            float l2 = sqrtf(camw[8]*camw[8] + camw[9]*camw[9] + camw[10]*camw[10]);
+            float tdx = camw[12] - ex, tdy = camw[13] - ey, tdz = camw[14] - ez;
+            float tdist2 = tdx*tdx + tdy*tdy + tdz*tdz;
+            if (l0 > 0.9f && l0 < 1.1f && l1 > 0.9f && l1 < 1.1f &&
+                l2 > 0.9f && l2 < 1.1f && tdist2 < 2500.0f) {
+                float inv[16] = {};
+                for (int r = 0; r < 3; r++)
+                    for (int c = 0; c < 3; c++)
+                        inv[c * 4 + r] = camw[r * 4 + c];
+                for (int i = 0; i < 3; i++)
+                    inv[12 + i] = -(camw[i * 4 + 0] * camw[12] +
+                                     camw[i * 4 + 1] * camw[13] +
+                                     camw[i * 4 + 2] * camw[14]);
+                inv[15] = 1.0f;
+                for (int i = 0; i < 16; i++) view[i] = inv[i];
+            }
+        }
+    }
     mat4Mul(proj, view, out);
 }
 
@@ -2819,7 +2979,19 @@ static int OnSwapBuffers(void *dpy, void *surface) {
 }
 
 static void apply_path_tick() {
-    fill_step();
+    try {
+        fill_step();
+    } catch (const std::exception &e) {
+        bt_exc_log("fill_step", e.what());
+        gFill.active = false;
+        gFillDone = true;
+        gExec.status = "fill_error";
+    } catch (...) {
+        bt_exc_log("fill_step", "unknown exception");
+        gFill.active = false;
+        gFillDone = true;
+        gExec.status = "fill_error";
+    }
     if (gFillDone && gPendingPath && !gCalcRunning.load()) {
         gPendingPath = false;
         start_calc();
@@ -2833,6 +3005,11 @@ static void apply_path_tick() {
         }
         gCalcDone.store(false);
         if (gBtActive && !r.steps.empty()) {
+            // Mirror steps for the overlay path line. The overlay reads
+            // gExec.steps; src2 execution itself runs via bt().setPath().
+            // gExec.active stays false so the legacy executor never runs.
+            gExec.steps = r.steps;
+            gExec.idx = 0;
             bt().setPath(r);
             gExec.status = "src2_executing";
             if (gCalcThread.joinable()) gCalcThread.join();
@@ -3301,7 +3478,19 @@ static void cmd_baritone(const std::string &raw) {
         std::string line = s;
         if (!line.empty() && line[0] == '#') line = line.substr(1);
         bt().setPlayer(make_player_state());
-        baritone::bt::CommandResult cr = bt().runCommand(line, mono_ms());
+        baritone::bt::CommandResult cr;
+        try {
+            cr = bt().runCommand(line, mono_ms());
+        } catch (const std::exception &e) {
+            bt_exc_log("runCommand", e.what());
+            gReply = std::string("{\"ok\":false,\"engine\":\"src2\",\"output\":\"exception: ") +
+                     jsonEscape(e.what()) + "\"}";
+            return;
+        } catch (...) {
+            bt_exc_log("runCommand", "unknown exception");
+            gReply = "{\"ok\":false,\"engine\":\"src2\",\"output\":\"exception: unknown\"}";
+            return;
+        }
         std::string reply = std::string("{\"ok\":") + (cr.ok ? "true" : "false") +
                             ",\"engine\":\"src2\",\"output\":\"" +
                             jsonEscape(cr.output) + "\"";
@@ -3915,7 +4104,20 @@ static void cmd_baritone(const std::string &raw) {
     } else if (c == "version") {
         reply = "{\"ok\":true,\"output\":\"Baritone Bedrock 1.0.0 (port of Baritone 26.3) for Minecraft Bedrock 1.26.66.1 build e96ddd68541814923c35460f8b99f27a66c51232\"}";
     } else if (c == "render") {
-        reply = "{\"ok\":true,\"output\":\"render refresh queued (snapshot repack)\"}";
+        if (tk.size() >= 2) {
+            if (tk[1] == "projA") gProjOffset.store(0xef0);
+            else if (tk[1] == "projB") gProjOffset.store(0xf74);
+            else if (tk[1] == "projOff" || tk[1] == "hand") gProjOffset.store(0);
+            else {
+                unsigned long long v = strtoull(tk[1].c_str(), nullptr, 0);
+                if (v) gProjOffset.store((uintptr_t)v);
+            }
+        }
+        char rb[160];
+        snprintf(rb, sizeof(rb),
+                 "{\"ok\":true,\"engine\":\"src2\",\"proj_offset\":\"0x%llx\"}",
+                 (unsigned long long)gProjOffset.load());
+        reply = rb;
     } else if (c == "repack" || c == "rescan") {
         gBlockPtrCache.clear();
         fill_start(fx - 32, fx + 32, fy - 16, fy + 20, fz - 32, fz + 32);
@@ -5069,7 +5271,15 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
             gClientLevelCache.store(*(uintptr_t *)(lp0 + 0x1f0));
     }
     if (gBtActive) {
-        bt().tick(make_player_state(), mono_ms(), true, false);
+        try {
+            bt().tick(make_player_state(), mono_ms(), true, false);
+        } catch (const std::exception &e) {
+            bt_exc_log("tick", e.what());
+            bt().clearPath();
+        } catch (...) {
+            bt_exc_log("tick", "unknown exception");
+            bt().clearPath();
+        }
     }
     overlay_publish();
     apply_native_tick();
@@ -5153,7 +5363,12 @@ static GoalSpec goalViewToSpec(const baritone::bt::GoalView &v) {
     }
     spec.x = v.x; spec.y = v.y; spec.z = v.z;
     spec.range = std::max(1, v.range);
-    spec.desc = v.text;
+    // Composite goals (mine/farm): key dedupe/debounce on the first goal
+    // only; the full child list changes every refresh and would defeat
+    // the pathTo guard, restarting the snapshot refill endlessly.
+    spec.desc = (v.kind == baritone::bt::GoalKind::COMPOSITE && v.text.size() > 80)
+                    ? v.text.substr(0, 80)
+                    : v.text;
     return spec;
 }
 
@@ -5329,6 +5544,9 @@ static void bt_setup() {
     };
     h.scan_blocks = [](const std::vector<std::string> &names, int cx, int cy, int cz, int radius) {
         std::vector<std::string> rows;
+        // Never scan a partial snapshot: processes would pick far-corner
+        // cells from the in-progress fill and churn refills endlessly.
+        if (gFill.active && gFill.done < gFill.total) return rows;
         std::lock_guard<std::mutex> lk(gSnapMutex);
         for (auto &kv : gCoordMap) {
             if (std::abs(kv.first.x - cx) > radius || std::abs(kv.first.z - cz) > radius ||
@@ -5360,7 +5578,10 @@ static void bt_setup() {
     h.set_move = [](float fwd, float strafe, bool sprint, bool sneak) {
         (void)sneak;
         gNativeOffF.store(24); gNativeOffS.store(20);
-        gNativeFwd.store(fwd * (sprint ? 1.0f : 1.0f));
+        // NOTE: sprint overdrive (axis > 1.0) was tested live and is
+        // clamped by the game to walk speed; sprint state itself is
+        // driven by the executor magnitude (1.0) through this path.
+        gNativeFwd.store(fwd);
         gNativeStrafe.store(strafe);
         gNativeMove.store(true);
     };
@@ -5425,6 +5646,22 @@ static void bt_setup() {
             (gFill.active || gPendingPath || gCalcRunning.load() || gExec.active ||
              (gBtPtr && gBtPtr->executing())))
             return;
+        // While a fill/calc is in flight, keep the pending spec: issuing a
+        // new start_pathfinding now would clear the snapshot mid-fill and
+        // livelock via process refresh churn. Processes re-assert their
+        // goal every tick, so the latest goal applies right after.
+        if (gFill.active || gPendingPath || gCalcRunning.load())
+            return;
+        // Debounce: never restart the full snapshot refill for the same
+        // goal in a tight loop (executor repath churn). A legitimate
+        // repath simply retries after the window.
+        static uint64_t lastPathfindMs = 0;
+        static std::string lastPathfindDesc;
+        uint64_t nowP = mono_ms();
+        if (spec.desc == lastPathfindDesc && nowP - lastPathfindMs < 1500)
+            return;
+        lastPathfindDesc = spec.desc;
+        lastPathfindMs = nowP;
         gExec.repaths = 0;
         start_pathfinding(spec);
     };
@@ -5437,6 +5674,7 @@ static void bt_setup() {
     host.sink.pause = []() { gExec.paused = true; native_move_off(); };
     host.sink.isPathing = []() { return gExec.active && !gExec.paused; };
     host.requestPath = [](const baritone::bt::GoalRequest &r) {
+        if (gFill.active || gPendingPath || gCalcRunning.load()) return;
         GoalSpec spec;
         spec.type = (int)r.type; spec.x = r.x; spec.y = r.y; spec.z = r.z;
         spec.range = r.range; spec.desc = r.desc;
@@ -5587,10 +5825,11 @@ static void log_traffic(const std::string &req, const std::string &rep) {
     fclose(f);
 }
 
-static void *server(void *) {
+static void *server(void *arg) {
+    long port = (long)(uintptr_t)arg;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     int yes = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(27404);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s, (sockaddr *)&a, sizeof(a)) != 0) { close(s); return nullptr; }
     listen(s, 16);
@@ -5639,7 +5878,8 @@ class ForgeHost {
     { FILE *f = fopen("/data/user/0/org.levimc.launcher/files/leviforge-host.log", "a");
       if (f) { fprintf(f, "js ready\n"); fclose(f); } }
     pthread_t th;
-    pthread_create(&th, nullptr, server, nullptr); pthread_detach(th);
+    pthread_create(&th, nullptr, server, (void *)(uintptr_t)27404); pthread_detach(th);
+    pthread_create(&th, nullptr, server, (void *)(uintptr_t)27405); pthread_detach(th);
     pthread_create(&th, nullptr, install_hooks, nullptr); pthread_detach(th);
     return true;
   }
