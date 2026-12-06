@@ -406,23 +406,24 @@ static std::vector<Map> read_maps() {
 /* /proc/self/maps is re-read at most every 2 s: this process has thousands of
  * mappings and parsing them per pointer check made bulk block scans take
  * minutes. */
-static const std::vector<Map> &maps_cached() {
-    static std::vector<Map> cache;
-    static uint64_t stamp = 0;
+static std::mutex gMapsMutex;
+static uint64_t gMapsStamp = 0;
+static void maps_refresh_locked() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-    if (cache.empty() || now - stamp > 2000) {
-        cache = read_maps();
-        stamp = now;
+    if (gMapsCache.empty() || now - gMapsStamp > 2000) {
+        gMapsCache = read_maps();
+        gMapsStamp = now;
     }
-    return cache;
 }
 static bool in_maps(uintptr_t addr, size_t len, const char *perm,
                     const char *scope, const Map *m = nullptr) {
     addr = untag_addr(addr);
     if (m) return addr >= m->lo && addr + len <= m->hi;
-    for (auto &x : maps_cached()) {
+    std::unique_lock<std::mutex> mapsLock(gMapsMutex);
+    maps_refresh_locked();
+    for (auto &x : gMapsCache) {
         if (addr < x.lo || addr + len > x.hi) continue;
         if (perm && x.perms.find(perm) == std::string::npos) continue;
         if (scope && !strcmp(scope, "mc") &&
@@ -1566,7 +1567,12 @@ struct FillState {
 static FillState gFill;
 static bool gFillDone = false;
 
+static std::unordered_map<uintptr_t, baritone::BlockInfo> gBlockPtrCache;
+static uint64_t gFillStartMs = 0;
+static uint64_t gFillMs = 0;
 static void fill_start(int x0,int x1,int y0,int y1,int z0,int z1) {
+    { struct timespec ts{}; clock_gettime(CLOCK_MONOTONIC, &ts);
+      gFillStartMs = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
     gFill = FillState();
     gFill.active = true;
     gFill.x0 = x0; gFill.x1 = x1; gFill.y0 = y0; gFill.y1 = y1; gFill.z0 = z0; gFill.z1 = z1;
@@ -1584,22 +1590,37 @@ static void fill_step() {
     uintptr_t bs = resolve_block_source();
     if (!bs) return;
     std::lock_guard<std::mutex> lk(gSnapMutex);
-    int budget = 1500;
+    int budget = 6000;
+    uintptr_t vt = *(uintptr_t *)bs;
+    uintptr_t fn = in_maps(vt + 2 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 2 * 8) : 0;
+    if (!fn || !in_maps(fn, 4, "x", "mc")) return;
     while (budget-- > 0 && gFill.done < gFill.total) {
         int x = gFill.cx, y = gFill.cy, z = gFill.cz;
         uintptr_t blk = 0;
-        std::string nm = block_name_at(bs, x, y, z, &blk);
-        if (!nm.empty()) {
-            int id;
-            auto it = gSnapNameIds.find(nm);
-            if (it == gSnapNameIds.end()) {
-                id = (int)gSnap.names.size();
-                gSnapNameIds.emplace(nm, id);
-                gSnap.names.push_back(nm);
-            } else id = it->second;
-            baritone::BlockInfo bi = baritone::classify(nm);
-            bi.nameId = id;
-            gSnap.cells[baritone::snapKey(x, y, z)] = bi;
+        struct { int x, y, z; } pos = {x, y, z};
+        void *bp = ((void *(*)(void *, void *))fn)((void *)bs, &pos);
+        blk = (uintptr_t)bp;
+        uintptr_t key = blk & 0x00FFFFFFFFFFFFFFULL;
+        auto cit = gBlockPtrCache.find(key);
+        if (cit != gBlockPtrCache.end()) {
+            gSnap.cells[baritone::snapKey(x, y, z)] = cit->second;
+        } else if (blk && in_maps(blk, 0x70, "r", nullptr)) {
+            uintptr_t leg = *(uintptr_t *)(blk + 0x68);
+            std::string nm = (leg && in_maps(leg + 0xc8, 0x10, "r", nullptr))
+                ? hashed_name(leg + 0xc8) : std::string();
+            if (!nm.empty()) {
+                int id;
+                auto it = gSnapNameIds.find(nm);
+                if (it == gSnapNameIds.end()) {
+                    id = (int)gSnap.names.size();
+                    gSnapNameIds.emplace(nm, id);
+                    gSnap.names.push_back(nm);
+                } else id = it->second;
+                baritone::BlockInfo bi = baritone::classify(nm);
+                bi.nameId = id;
+                gSnap.cells[baritone::snapKey(x, y, z)] = bi;
+                gBlockPtrCache.emplace(key, bi);
+            }
         }
         gFill.done++;
         gFill.cx++;
@@ -1607,7 +1628,11 @@ static void fill_step() {
         if (gFill.cy > gFill.y1) { gFill.cy = gFill.y0; gFill.cz++; }
         if (gFill.cz > gFill.z1) { gFill.cz = gFill.z0; }
     }
-    if (gFill.done >= gFill.total) { gFill.active = false; gFillDone = true; }
+    if (gFill.done >= gFill.total) {
+        gFill.active = false; gFillDone = true;
+        { struct timespec ts{}; clock_gettime(CLOCK_MONOTONIC, &ts);
+          gFillMs = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 - gFillStartMs; }
+    }
 }
 
 static baritone::SettingsView viewFromRegistry() {
@@ -1795,6 +1820,75 @@ static void touch_release_now() {
 static std::atomic<bool> gJumpActive{false};
 static std::atomic<uint64_t> gJumpUntilMs{0};
 static std::atomic<bool> gJumpDownSent{false};
+/* Native ECS input injection (no touch): written every tick from OnTick. */
+static std::atomic<bool> gNativeMove{false};
+static std::atomic<unsigned> gNativeOffF{24}, gNativeOffS{20};
+static std::atomic<unsigned> gNativeOffJ{16};
+static std::atomic<uint64_t> gNativeJumpUntilMs{0};
+static std::atomic<unsigned> gNativeJumpVal{1};
+static std::atomic<bool> gVelActive{false};
+static std::atomic<uint64_t> gVelUntilMs{0};
+static std::atomic<float> gVelX{0}, gVelY{0}, gVelZ{0};
+static std::atomic<float> gNativeFwd{0}, gNativeStrafe{0};
+static std::atomic<bool> gNativeJump{false};
+static std::atomic<bool> gNativeLook{false};
+static std::atomic<float> gNativeYaw{0}, gNativePitch{0};
+
+static void apply_native_tick() {
+    if (gNativeMove.load()) {
+        uintptr_t el = 0;
+        if (ecs_elem(kMoveInputVt, 100, el) && in_maps(el, 100, "rw", nullptr)) {
+            *(float *)(el + gNativeOffF.load()) = gNativeFwd.load();
+            *(float *)(el + gNativeOffS.load()) = gNativeStrafe.load();
+            unsigned char *fl = (unsigned char *)(el + gNativeOffJ.load());
+            bool jb = gNativeJump.load() && mono_ms() < gNativeJumpUntilMs.load();
+            if (jb) *fl = (unsigned char)gNativeJumpVal.load();
+            else *fl &= (unsigned char)~0x01;
+        }
+    }
+    if (gVelActive.load() && mono_ms() < gVelUntilMs.load()) {
+        uintptr_t el2 = 0;
+        if (ecs_elem(kStateVectorVt, 36, el2) && in_maps(el2 + 24, 12, "rw", nullptr)) {
+            float vv[3] = {gVelX.load(), gVelY.load(), gVelZ.load()};
+            memcpy((void *)(el2 + 24), vv, 12);
+        }
+    }
+    if (gNativeLook.load()) {
+        uintptr_t el = 0;
+        if (ecs_elem(kActorRotVt, 16, el) && in_maps(el, 16, "rw", nullptr)) {
+            float v[4] = {gNativePitch.load(), gNativeYaw.load(),
+                          gNativePitch.load(), gNativeYaw.load()};
+            memcpy((void *)el, v, 16);
+        }
+    }
+}
+
+extern "C" {
+__attribute__((visibility("hidden"))) void *gOrigRotWrite = nullptr;
+}
+extern "C" void rot_write_hook();
+extern "C" void rot_write_handler() {
+    if (!gNativeLook.load()) return;
+    uintptr_t el = 0;
+    if (ecs_elem(kActorRotVt, 16, el) && in_maps(el, 16, "rw", nullptr)) {
+        float v[4] = {gNativePitch.load(), gNativeYaw.load(),
+                      gNativePitch.load(), gNativeYaw.load()};
+        memcpy((void *)el, v, 16);
+    }
+}
+
+static void native_move_off() {
+    gNativeMove.store(false);
+    gNativeJump.store(false);
+    uintptr_t el = 0;
+    if (ecs_elem(kMoveInputVt, 100, el) && in_maps(el, 100, "rw", nullptr)) {
+        *(float *)(el + gNativeOffF.load()) = 0.0f;
+        *(float *)(el + gNativeOffS.load()) = 0.0f;
+        *(unsigned char *)(el + gNativeOffJ.load()) &= (unsigned char)~0x01;
+    }
+    gExec.touchHeld = false;
+}
+
 static void apply_jump_tick() {
     if (!gJumpActive.load()) return;
     uint64_t now = mono_ms();
@@ -1821,11 +1915,16 @@ static void apply_jump_tick() {
         gJumpActive.store(false);
     }
 }
-static void jump_pulse() {
-    gJumpUntilMs.store(mono_ms() + 200);
-    gJumpDownSent.store(false);
-    gJumpActive.store(true);
+static void vel_pulse_y(float vy, uint64_t durMs) {
+    uintptr_t el = 0;
+    float cv[3] = {0, 0, 0};
+    if (ecs_elem(kStateVectorVt, 36, el) && in_maps(el + 24, 12, "r", nullptr))
+        memcpy(cv, (void *)(el + 24), 12);
+    gVelX.store(cv[0]); gVelY.store(vy); gVelZ.store(cv[2]);
+    gVelUntilMs.store(mono_ms() + durMs);
+    gVelActive.store(true);
 }
+static void jump_pulse() { vel_pulse_y(0.42f, 150); }
 
 static bool break_block_at(int x, int y, int z, int face) {
     uintptr_t lp = gLocalPlayer.load();
@@ -1897,8 +1996,8 @@ static void apply_path_tick() {
     memcpy(pos, (void *)(lp + 0x56c), 12);
     int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1]), fz = (int)floorf(pos[2]);
     if (gExec.idx >= gExec.steps.size()) {
-        touch_release_now();
-        gLookActive.store(false);
+        native_move_off();
+        gNativeLook.store(false);
         gExec.active = false;
         gExec.status = "done";
         return;
@@ -1931,7 +2030,9 @@ static void apply_path_tick() {
                     dyTol = 3;
             }
         }
-        if (sqrtf(ddx*ddx + ddz*ddz) < 0.75f && std::abs(fy - tgt.y) <= dyTol) {
+        bool lastStep = (gExec.idx + 1 >= gExec.steps.size());
+        float arrR = lastStep ? 0.45f : 0.75f;
+        if (sqrtf(ddx*ddx + ddz*ddz) < arrR && std::abs(fy - tgt.y) <= dyTol) {
             gExec.idx++;
             gExec.lastProgressMs = mono_ms();
             gExec.lastX = pos[0]; gExec.lastZ = pos[2];
@@ -1967,10 +2068,10 @@ static void apply_path_tick() {
     float distBC = sqrtf(bdx * bdx + bdy * bdy + bdz * bdz);
     float pitchTo = atan2f(-bdy, sqrtf(bdx * bdx + bdz * bdz)) * 57.2957795f;
     if (breaking && distBC < 5.0f) {
-        if (gExec.touchHeld) touch_release_now();
-        gLookTYaw.store(yawTo);
-        gLookTPitch.store(pitchTo);
-        gLookActive.store(true);
+        native_move_off();
+        gNativeYaw.store(yawTo);
+        gNativePitch.store(pitchTo);
+        gNativeLook.store(true);
         if (now - gExec.lastBreakMs > 350) {
             // (progress timer also refreshed below; ineffective breaks
             // are caught by repath when the same step stalls pos progress)
@@ -1992,17 +2093,15 @@ static void apply_path_tick() {
         if (read_rot(cpit, cyaw)) {
             float yerr = fabsf(angle_diff(yawTo, cyaw));
             if (yerr > 40.0f) {
-                if (gExec.touchHeld) touch_release_now();
-                gLookTYaw.store(yawTo);
-                gLookTPitch.store(0.0f);
-                gLookActive.store(true);
+                native_move_off();
+                gNativeYaw.store(yawTo);
+                gNativePitch.store(0.0f);
+                gNativeLook.store(true);
                 gExec.lastProgressMs = now;
                 return;
             }
         }
-        gLookActive.store(false);
     }
-    gTouchX.store(300); gTouchY0.store(800);
     {
         float cyaw2 = 0, cpit2 = 0;
         float fwd = 1.0f, str = 0.0f;
@@ -2015,20 +2114,21 @@ static void apply_path_tick() {
             fwd = ux * fxv + uz * fzv;
             str = ux * rxv + uz * rzv;
         }
-        int dragX = 300 + (int)(str * 170.0f);
-        int dragY = 800 - (int)(fwd * 230.0f);
-        if (dragX < 130) dragX = 130; if (dragX > 470) dragX = 470;
-        if (dragY < 540) dragY = 540; if (dragY > 880) dragY = 880;
-        gTouchDragX.store(dragX);
-        gTouchDragY.store(dragY);
+        if (gExec.idx + 1 >= gExec.steps.size() && hl > 0.01f) {
+            float sc = hl / 1.2f;
+            if (sc < 0.12f) sc = 0.12f;
+            if (sc > 1.0f) sc = 1.0f;
+            fwd *= sc; str *= sc;
+        }
+        gNativeOffF.store(24); gNativeOffS.store(20);
+        gNativeFwd.store(fwd);
+        gNativeStrafe.store(str);
+        gNativeMove.store(true);
+        gExec.touchHeld = true;
     }
-    if (!gTouchActive.load()) {
-        gTouchPhase.store(0);
-        gTouchNextMs.store(0);
-        gTouchActive.store(true);
-    }
-    gExec.touchHeld = true;
-    gTouchDeadlineMs.store(now + 250);
+    gNativeYaw.store(yawTo);
+    gNativePitch.store(0.0f);
+    gNativeLook.store(true);
     // jump for ascend / stuck
     bool inWater = false;
     if (bs) { uintptr_t bb = 0; inWater = block_name_at(bs, fx, fy, fz, &bb) == "minecraft:water"; }
@@ -2039,23 +2139,21 @@ static void apply_path_tick() {
         gExec.lastJumpMs = now;
     }
     if (inWater && now - gExec.lastJumpMs > 500) {
-        gJumpUntilMs.store(now + 320);
-        gJumpDownSent.store(false);
-        gJumpActive.store(true);
+        vel_pulse_y(0.35f, 320);
         gExec.lastJumpMs = now;
     }
     if (now - gExec.lastProgressMs > 3500) {
         gExec.stuckCount++;
         if (gExec.stuckCount >= 2 && gHasGoal && gExec.repaths < 2) {
-            touch_release_now();
+            native_move_off();
             gExec.active = false;
             gExec.repaths++;
             start_pathfinding(gGoalSpec);
             return;
         }
         if (gExec.stuckCount >= 3) {
-            touch_release_now();
-            gLookActive.store(false);
+            native_move_off();
+            gNativeLook.store(false);
             gExec.active = false;
             gExec.status = "stuck_cancelled";
             return;
@@ -2283,13 +2381,13 @@ static void cmd_baritone(const std::string &raw) {
         gExec.active = false;
         gExec.paused = false;
         gPendingPath = false;
-        touch_release_now();
-        gLookActive.store(false);
+        native_move_off();
+        gNativeLook.store(false);
         gExec.status = "cancelled";
         reply = "{\"ok\":true,\"output\":\"ok canceled\"}";
     } else if (c == "pause") {
         gExec.paused = true;
-        touch_release_now();
+        native_move_off();
         reply = "{\"ok\":true,\"output\":\"Paused\"}";
     } else if (c == "resume") {
         gExec.paused = false;
@@ -2357,9 +2455,10 @@ static void cmd_baritone(const std::string &raw) {
         char buf[768];
         const char *st = gExec.status.c_str();
         snprintf(buf, sizeof(buf),
-            "{\"ok\":true,\"output\":\"status=%s paused=%s active=%s calc=%s fill=%d/%d idx=%zu steps=%zu repaths=%d\",\"status\":\"%s\",\"paused\":%s,\"active\":%s,\"calc_running\":%s,\"fill_done\":%d,\"fill_total\":%d,\"idx\":%zu,\"steps\":%zu,\"goal\":\"%s\"}",
+            "{\"ok\":true,\"output\":\"status=%s paused=%s active=%s calc=%s fill=%d/%d fill_ms=%llu idx=%zu steps=%zu repaths=%d\",\"status\":\"%s\",\"paused\":%s,\"active\":%s,\"calc_running\":%s,\"fill_done\":%d,\"fill_total\":%d,\"idx\":%zu,\"steps\":%zu,\"goal\":\"%s\"}",
             st, gExec.paused ? "true" : "false", gExec.active ? "true" : "false",
             gCalcRunning.load() ? "true" : "false", gFill.done, gFill.total,
+            (unsigned long long)gFillMs,
             gExec.idx, gExec.steps.size(), gExec.repaths,
             st, gExec.paused ? "true" : "false", gExec.active ? "true" : "false",
             gCalcRunning.load() ? "true" : "false", gFill.done, gFill.total,
@@ -3298,6 +3397,71 @@ static void handle_command(const std::string &cmd) {
         catch (...) { gReply = "{\"ok\":false,\"error\":\"baritone_cmd exception\"}"; }
         return;
     }
+    if (cmd.rfind("lp_look_native ", 0) == 0) {
+        float yv = 0, pv = 0;
+        sscanf(cmd.c_str(), "lp_look_native %f %f", &yv, &pv);
+        gNativeYaw.store(yv); gNativePitch.store(pv); gNativeLook.store(true);
+        char bb[256];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"yaw\":%.4f,\"pitch\":%.4f}", yv, pv);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_look_native_stop", 0) == 0) {
+        gNativeLook.store(false);
+        gReply = "{\"ok\":true}"; return;
+    }
+    if (cmd.rfind("lp_native_move ", 0) == 0) {
+        int which = 0; float fwd = 0, str = 0; int jmp = 0;
+        unsigned offF = 24, offS = 20, offJ = 16;
+        sscanf(cmd.c_str(), "lp_native_move %d %f %f %d %u %u %u", &which, &fwd, &str, &jmp, &offF, &offS, &offJ);
+        gNativeOffJ.store(offJ);
+        (void)which;
+        gNativeOffF.store(offF); gNativeOffS.store(offS);
+        gNativeFwd.store(fwd); gNativeStrafe.store(str); gNativeJump.store(jmp != 0);
+        if (jmp) gNativeJumpUntilMs.store(mono_ms() + 100000000ULL);
+        gNativeMove.store(true);
+        char pb2[64]; read_pos(pb2, sizeof(pb2));
+        char bb[320];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"offF\":%u,\"offS\":%u,\"pos_before\":%s}",
+                 offF, offS, pb2);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_native_move_stop", 0) == 0) {
+        gNativeMove.store(false);
+        uintptr_t el = 0;
+        if (ecs_elem(kMoveInputVt, 100, el) && in_maps(el, 100, "rw", nullptr)) {
+            *(float *)(el + gNativeOffF.load()) = 0.0f;
+            *(float *)(el + gNativeOffS.load()) = 0.0f;
+            *(unsigned char *)(el + gNativeOffJ.load()) &= (unsigned char)~0x01;
+        }
+        char pb2[64]; read_pos(pb2, sizeof(pb2));
+        char bb[256];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"pos_after\":%s}", pb2);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_vel ", 0) == 0) {
+        float vx=0, vy=0, vz=0;
+        sscanf(cmd.c_str(), "lp_vel %f %f %f", &vx, &vy, &vz);
+        gVelX.store(vx); gVelY.store(vy); gVelZ.store(vz);
+        gVelUntilMs.store(mono_ms() + 3600000ULL); gVelActive.store(true);
+        char pb2[64]; read_pos(pb2, sizeof(pb2));
+        char bb[256];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"vel\":[%g,%g,%g],\"pos_before\":%s}", vx, vy, vz, pb2);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_jump", 0) == 0) {
+        char pb2[64]; read_pos(pb2, sizeof(pb2));
+        jump_pulse();
+        char bb[256];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"pos_before\":%s}", pb2);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_vel_stop", 0) == 0) {
+        gVelActive.store(false);
+        char pb2[64]; read_pos(pb2, sizeof(pb2));
+        char bb[256];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"pos_after\":%s}", pb2);
+        gReply = bb; return;
+    }
     if (cmd.rfind("lp_rot", 0) == 0) return cmd_lp_rot();
     if (cmd.rfind("lp_look2 ", 0) == 0) return cmd_lp_look2(cmd);
     if (cmd.rfind("lp_move_touch", 0) == 0) return cmd_lp_move_touch(cmd);
@@ -3439,6 +3603,7 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     apply_touch_tick();
     apply_jump_tick();
     apply_path_tick();
+    apply_native_tick();
     if (gOrigTick)
         ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
                    uint64_t, uint64_t, uint64_t))gOrigTick)(a, b1, b2, b3, b4, b5, b6, b7);
@@ -3495,6 +3660,7 @@ static void *install_hooks(void *) {
     int h3 = hook((void *)(gBase + 0xaf66d44), (void *)&OnLp3, &gOrigLp3, 200);
     int h4 = hook((void *)(gBase + 0xaf66940), (void *)&OnLp4, &gOrigLp4, 200);
     int h5 = hook((void *)(gBase + 0xaf668a8), (void *)&OnLp5, &gOrigLp5, 200);
+    int hrw = hook((void *)(gBase + 0xcdd4394), (void *)&rot_write_hook, &gOrigRotWrite, 200);
     // RAM asset overlay: hook every imported AAsset* entry point (WTMB-proven
     // PLT stubs). Detours fall through untouched when no overlay matches.
     int r7 = hook((void *)(gBase + 0x13668ee0), (void *)&asset_open_detour,
