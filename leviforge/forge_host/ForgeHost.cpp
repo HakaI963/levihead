@@ -26,6 +26,7 @@
 #include "baritone_core.hpp"
 #include "baritone_settings.hpp"
 #include "overlay_renderer.hpp"
+#include "src2/bt_baritone.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1085,6 +1086,7 @@ static std::atomic<int> gSwapHookStatus{-1};
 static std::atomic<uint64_t> gOverlayDrawCalls{0};
 static std::atomic<int> gOverlayGlError{-1};
 static std::atomic<float> gOverlayNdc0{0}, gOverlayNdc1{0}, gOverlayNdc2{0};
+static std::string bt_telemetry();
 static void cmd_lp_state() {
     uintptr_t lp = gLocalPlayer.load();
     if (!lp || !in_maps(lp, 0xd00, "r", nullptr)) {
@@ -1134,16 +1136,8 @@ static void cmd_lp_state() {
     gReply = b;
     {
         char tb[160];
-        snprintf(tb, sizeof(tb), ",\"tick_us_max\":%llu,\"hook_fps\":%llu,"
-                 "\"egl_swap_hits\":%llu,\"overlay_draw_calls\":%llu,\"gl_error\":%d,\"swap_hook\":%d,"
-                 "\"ndc\":[%.3f,%.3f,%.3f]",
-                 (unsigned long long)gTickMaxUs.load(),
-                 (unsigned long long)gHookFps.load(),
-                 (unsigned long long)gEglSwapHits.load(),
-                 (unsigned long long)gOverlayDrawCalls.load(),
-                 gOverlayGlError.load(),
-                 gSwapHookStatus.load(),
-                 gOverlayNdc0.load(), gOverlayNdc1.load(), gOverlayNdc2.load());
+        std::string tfrag = bt_telemetry();
+        gReply.insert(gReply.size() - 1, tfrag);
         gReply.insert(gReply.size() - 1, tb);
     }
 }
@@ -1607,6 +1601,17 @@ static void cmd_lp_move_touch(const std::string &cmd) {
  * in OnTick driving look (apply_look_tick), joystick (apply_touch_tick),
  * jump pulses and GameMode breaks. */
 static baritone::SettingsRegistry gSettings;
+/* src2 Baritone controller: constructed lazily (static-init order safety). */
+static baritone::bt::BaritoneController *gBtPtr = nullptr;
+static bool gBtActive = false;
+static baritone::bt::PlayerState make_player_state();
+static baritone::bt::BaritoneController &bt() {
+    if (!gBtPtr) {
+        gSettings.ensureInit();
+        gBtPtr = new baritone::bt::BaritoneController(&gSettings);
+    }
+    return *gBtPtr;
+}
 static std::shared_ptr<baritone::Snapshot> gSnapPtr = std::make_shared<baritone::Snapshot>();
 #define gSnap (*gSnapPtr)
 static std::unordered_map<baritone::BlockPos, baritone::BlockInfo, baritone::PosHash> gCoordMap;
@@ -2813,6 +2818,12 @@ static void apply_path_tick() {
             r = std::move(gCalcResult);
         }
         gCalcDone.store(false);
+        if (gBtActive && !r.steps.empty()) {
+            bt().setPath(r);
+            gExec.status = "src2_executing";
+            if (gCalcThread.joinable()) gCalcThread.join();
+            return;
+        }
         if (!r.steps.empty()) {
             gExec.steps = std::move(r.steps);
             gExec.idx = 0;
@@ -2854,6 +2865,7 @@ static void apply_path_tick() {
         if (gCalcThread.joinable()) gCalcThread.join();
     }
     process_tick();
+    if (gBtActive && bt().executing()) return;
     if (gExec.direct) {
         uintptr_t lp = gLocalPlayer.load();
         if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return;
@@ -3271,6 +3283,20 @@ static bool parseCoord(const std::string &tok, int base, int &out) {
 static void cmd_baritone(const std::string &raw) {
     gSettings.ensureInit();
     std::string s = raw;
+    if (gBtActive) {
+        std::string line = s;
+        if (!line.empty() && line[0] == '#') line = line.substr(1);
+        bt().setPlayer(make_player_state());
+        baritone::bt::CommandResult cr = bt().runCommand(line, mono_ms());
+        std::string reply = std::string("{\"ok\":") + (cr.ok ? "true" : "false") +
+                            ",\"engine\":\"src2\",\"output\":\"" +
+                            jsonEscape(cr.output) + "\"";
+        if (!cr.ok)
+            reply += ",\"error\":\"" + jsonEscape(cr.output) + "\"";
+        reply += "}";
+        gReply = reply;
+        return;
+    }
     // strip "baritone_cmd " handled by dispatcher; body may start with '#'
     if (!s.empty() && s[0] == '#') s = s.substr(1);
     auto tk = splitWs(s);
@@ -5022,6 +5048,9 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     apply_touch_tick();
     apply_jump_tick();
     apply_path_tick();
+    if (gBtActive) {
+        bt().tick(make_player_state(), mono_ms(), true, false);
+    }
     overlay_publish();
     apply_native_tick();
     {
@@ -5051,6 +5080,271 @@ static void OnHud(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     if (gOrigHud)
         ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
                    uint64_t, uint64_t, uint64_t))gOrigHud)(a, b1, b2, b3, b4, b5, b6, b7);
+}
+
+
+/* ---- src2 integration: host hooks + pathing sink ------------------------ */
+static baritone::bt::PlayerState make_player_state() {
+    baritone::bt::PlayerState ps;
+    uintptr_t lp = gLocalPlayer.load();
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) {
+        float v[3];
+        memcpy(v, (void *)(lp + 0x56c), 12);
+        ps.x = v[0]; ps.y = v[1]; ps.z = v[2];
+    }
+    uintptr_t el = 0;
+    if (ecs_elem(kStateVectorVt, 36, el) && in_maps(el, 36, "r", nullptr)) {
+        float sv[9];
+        memcpy(sv, (void *)el, 36);
+        ps.vx = sv[6]; ps.vy = sv[7]; ps.vz = sv[8];
+    }
+    uintptr_t rl = 0;
+    if (ecs_elem(kActorRotVt, 16, rl) && in_maps(rl, 16, "r", nullptr)) {
+        float r[4];
+        memcpy(r, (void *)rl, 16);
+        ps.pitch = r[2]; ps.yaw = r[3]; // applied (prev) rotation
+    }
+    uintptr_t bs = resolve_block_source();
+    if (bs) {
+        int fx = (int)floorf(ps.x), fy = (int)floorf(ps.y - 1.62), fz = (int)floorf(ps.z);
+        uintptr_t bb = 0;
+        ps.inWater = block_name_at(bs, fx, fy, fz, &bb) == "minecraft:water" ||
+                     block_name_at(bs, fx, fy + 1, fz, &bb) == "minecraft:water";
+        std::string below = block_name_at(bs, fx, fy - 1, fz, &bb);
+        auto bi = baritone::classify(below);
+        ps.onGround = (bi.flags & (baritone::BF_SOLID | baritone::BF_SLAB | baritone::BF_STAIRS)) &&
+                      fabsf(ps.vy) < 0.08f;
+    }
+    return ps;
+}
+
+static GoalSpec goalViewToSpec(const baritone::bt::GoalView &v) {
+    GoalSpec spec;
+    switch (v.kind) {
+        case baritone::bt::GoalKind::BLOCK: spec.type = 0; break;
+        case baritone::bt::GoalKind::XZ: spec.type = 1; break;
+        case baritone::bt::GoalKind::YLEVEL: spec.type = 2; break;
+        case baritone::bt::GoalKind::NEAR: spec.type = 3; break;
+        case baritone::bt::GoalKind::TWO_BLOCKS: spec.type = 4; break;
+        case baritone::bt::GoalKind::GET_TO_BLOCK: spec.type = 5; break;
+        case baritone::bt::GoalKind::AXIS: spec.type = 6; break;
+        case baritone::bt::GoalKind::INVERTED: spec.type = 7; break;
+        default: spec.type = 0; break;
+    }
+    spec.x = v.x; spec.y = v.y; spec.z = v.z;
+    spec.range = std::max(1, v.range);
+    spec.desc = v.text;
+    return spec;
+}
+
+static void bt_setup() {
+    using namespace baritone::bt;
+    auto &h = host::hooks();
+    h.block_name = [](int x, int y, int z) -> std::string {
+        std::lock_guard<std::mutex> lk(gSnapMutex);
+        auto it = gCoordMap.find({x, y, z});
+        if (it == gCoordMap.end()) return "minecraft:air";
+        return gSnap.nameOf(it->second);
+    };
+    h.chunk_loaded = [](int, int) { return true; };
+    h.entities = []() {
+        std::vector<EntityView> out;
+        uintptr_t lp = gLocalPlayer.load();
+        if (!lp || !in_maps(lp + 0x10, 8, "r", nullptr)) return out;
+        uintptr_t reg = *(uintptr_t *)(lp + 0x10);
+        if (!reg || !in_maps(reg + 0x58, 8, "r", nullptr)) return out;
+        uint32_t self = *(uint32_t *)(lp + 0x18);
+        uintptr_t pb = *(uintptr_t *)(reg + 0x50), se = *(uintptr_t *)(reg + 0x58);
+        if (!pb || !se || se <= pb) return out;
+        size_t count = (se - pb) / 32;
+        for (size_t i = 0; i < count && out.size() < 128; i++) {
+            uintptr_t e = pb + i * 32;
+            if (!in_maps(e + 0x18, 8, "r", nullptr)) continue;
+            uintptr_t st = *(uintptr_t *)(e + 0x10);
+            if (!st || !in_maps(st, 8, "r", nullptr)) continue;
+            if (*(uintptr_t *)st - gBase != kStateVectorVt) continue;
+            uintptr_t eb = *(uintptr_t *)(st + 0x20), ee = *(uintptr_t *)(st + 0x28);
+            uintptr_t packed = *(uintptr_t *)(st + 0x50);
+            if (!eb || !ee || !packed) continue;
+            size_t n = (ee - eb) / 4;
+            for (size_t j = 0; j < n && out.size() < 128; j++) {
+                uint32_t id = *(uint32_t *)(eb + j * 4);
+                if (id == self) continue;
+                uintptr_t page = *(uintptr_t *)(packed + (j >> 7) * 8);
+                if (!page || !in_maps(page + (j & 0x7f) * 36, 36, "r", nullptr)) continue;
+                float ep[3];
+                memcpy(ep, (void *)(page + (j & 0x7f) * 36), 12);
+                EntityView ev;
+                ev.name = "minecraft:entity";
+                ev.x = ep[0]; ev.y = ep[1] - 1.62; ev.z = ep[2];
+                out.push_back(ev);
+            }
+            break;
+        }
+        return out;
+    };
+    h.scan_blocks = [](const std::vector<std::string> &names, int cx, int cy, int cz, int radius) {
+        std::vector<std::string> rows;
+        std::lock_guard<std::mutex> lk(gSnapMutex);
+        for (auto &kv : gCoordMap) {
+            if (std::abs(kv.first.x - cx) > radius || std::abs(kv.first.z - cz) > radius ||
+                std::abs(kv.first.y - cy) > radius)
+                continue;
+            const std::string &nm = gSnap.nameOf(kv.second);
+            for (auto &w : names) {
+                if (nm == w) {
+                    rows.push_back(std::to_string(kv.first.x) + "," + std::to_string(kv.first.y) +
+                                   "," + std::to_string(kv.first.z) + "," + nm);
+                    break;
+                }
+            }
+            if (rows.size() > 512) break;
+        }
+        return rows;
+    };
+    h.height_at = [](int x, int z) {
+        std::lock_guard<std::mutex> lk(gSnapMutex);
+        for (int y = 320; y >= -64; y--) {
+            auto it = gCoordMap.find({x, y, z});
+            if (it == gCoordMap.end()) continue;
+            if (it->second.flags & baritone::BF_AIR) continue;
+            return y;
+        }
+        return -64;
+    };
+    h.block_age = [](int, int, int) { return -1; };
+    h.set_move = [](float fwd, float strafe, bool sprint, bool sneak) {
+        (void)sneak;
+        gNativeOffF.store(24); gNativeOffS.store(20);
+        gNativeFwd.store(fwd * (sprint ? 1.0f : 1.0f));
+        gNativeStrafe.store(strafe);
+        gNativeMove.store(true);
+    };
+    h.set_look = [](float yaw, float pitch) {
+        gNativeYaw.store(yaw); gNativePitch.store(pitch); gNativeLook.store(true);
+    };
+    h.pulse_jump = [](float vy, int ms) { vel_pulse_y(vy, (uint64_t)(ms > 0 ? ms : 150)); };
+    h.zero_horizontal_velocity = []() { zero_hvel(); };
+    h.break_block = [](int x, int y, int z) {
+        uintptr_t bs = resolve_block_source();
+        if (bs) { uintptr_t bb = 0; select_best_tool_for(block_name_at(bs, x, y, z, &bb)); }
+        aim_at_cell(x, y, z);
+        return break_block_at(x, y, z, face_toward_player(x, y, z));
+    };
+    h.place_block = [](int x, int y, int z) {
+        int slot = find_hotbar_slot("", true);
+        if (slot < 0) return false;
+        select_hotbar_slot(slot);
+        aim_at_cell(x, y - 1, z);
+        return place8_call(x, y - 1, z, 1, slot, 1.0f);
+    };
+    h.right_click_block = [](int x, int y, int z) {
+        aim_at_cell(x, y, z);
+        return place8_call(x, y, z, face_toward_player(x, y, z), hotbar_selected(), 1.0f);
+    };
+    h.select_item = [](const std::string &n) {
+        int sl = find_hotbar_slot(n, false);
+        return sl >= 0 && select_hotbar_slot(sl);
+    };
+    h.has_item = [](const std::string &n) { return find_hotbar_slot(n, true) >= 0; };
+    h.now_ms = []() { return mono_ms(); };
+    h.log = [](const std::string &line) {
+        FILE *f = fopen("/data/user/0/org.levimc.launcher/files/baritone-src2.log", "a");
+        if (f) { fprintf(f, "%s\n", line.c_str()); fclose(f); }
+    };
+    h.notify = [](const std::string &line, bool err) {
+        FILE *f = fopen("/data/user/0/org.levimc.launcher/files/baritone-src2.log", "a");
+        if (f) { fprintf(f, "[%s] %s\n", err ? "err" : "msg", line.c_str()); fclose(f); }
+    };
+    h.reachable = [](int x, int y, int z, float reach) {
+        uintptr_t lp = gLocalPlayer.load();
+        float p[3] = {0, 0, 0};
+        if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+        float dx = p[0] - (x + 0.5f), dy = p[1] - (y + 0.5f), dz = p[2] - (z + 0.5f);
+        return sqrtf(dx * dx + dy * dy + dz * dz) <= reach;
+    };
+    h.use_firework = nullptr;
+
+    BaritoneHost host;
+    host.sink.setGoal = [](const baritone::Goal *g) {
+        baritone::bt::GoalView v = baritone::bt::goalView(g);
+        GoalSpec spec = goalViewToSpec(v);
+        if (gHasGoal && spec.desc == gGoalSpec.desc) return;
+        gGoalSpec = spec; gHasGoal = true;
+    };
+    host.sink.pathTo = [](const baritone::Goal *g) {
+        baritone::bt::GoalView v = baritone::bt::goalView(g);
+        GoalSpec spec = goalViewToSpec(v);
+        // Processes re-assert their goal every tick: do not restart the
+        // fill/calc/executor when the same goal is already being worked on.
+        if (gHasGoal && spec.desc == gGoalSpec.desc &&
+            (gFill.active || gPendingPath || gCalcRunning.load() || gExec.active ||
+             (gBtPtr && gBtPtr->executing())))
+            return;
+        gExec.repaths = 0;
+        start_pathfinding(spec);
+    };
+    host.sink.cancel = []() {
+        gCalcGen.fetch_add(1);
+        gExec.active = false; gExec.paused = false; gPendingPath = false; gExec.direct = false;
+        native_move_off(); gNativeLook.store(false);
+        if (gBtPtr) gBtPtr->clearPath();
+    };
+    host.sink.pause = []() { gExec.paused = true; native_move_off(); };
+    host.sink.isPathing = []() { return gExec.active && !gExec.paused; };
+    host.requestPath = [](const baritone::bt::GoalRequest &r) {
+        GoalSpec spec;
+        spec.type = (int)r.type; spec.x = r.x; spec.y = r.y; spec.z = r.z;
+        spec.range = r.range; spec.desc = r.desc;
+        gExec.repaths = 0;
+        start_pathfinding(spec);
+    };
+    host.commandServices.saveAll = []() {};
+    host.commandServices.reloadAll = []() {};
+    host.commandServices.repack = []() {
+        uintptr_t lp = gLocalPlayer.load();
+        float p[3] = {0, 0, 0};
+        if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+        int fx = (int)floorf(p[0]), fy = (int)floorf(p[1] - 1.62f), fz = (int)floorf(p[2]);
+        gBlockPtrCache.clear();
+        fill_start(fx - 32, fx + 32, fy - 16, fy + 20, fz - 32, fz + 32);
+        return 0;
+    };
+    host.commandServices.render = []() {};
+    host.commandServices.gc = []() {};
+    host.commandServices.openClick = []() {};
+    host.commandServices.eta = []() {
+        return std::string("status=") + gExec.status;
+    };
+    host.commandServices.cameraPos = []() {
+        uintptr_t lp = gLocalPlayer.load();
+        baritone::BlockPos bp{0, 0, 0};
+        float p[3] = {0, 0, 0};
+        if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+        bp.x = (int)floorf(p[0]); bp.y = (int)floorf(p[1] - 1.62f); bp.z = (int)floorf(p[2]);
+        return bp;
+    };
+    host.commandServices.log = [](const std::string &line) {
+        FILE *f = fopen("/data/user/0/org.levimc.launcher/files/baritone-src2.log", "a");
+        if (f) { fprintf(f, "%s\n", line.c_str()); fclose(f); }
+    };
+    bt().host() = host;
+    gBtActive = true;
+}
+
+static std::string bt_telemetry() {
+    char tb[384];
+    snprintf(tb, sizeof(tb),
+             ",\"src2\":%s,\"src2_exec\":%s,\"exec_status\":\"%s\",\"calc_running\":%s,"
+             "\"fill\":\"%d/%d\",\"tick_us_max\":%llu,\"hook_fps\":%llu",
+             gBtActive ? "true" : "false",
+             (gBtPtr && gBtPtr->executing()) ? "true" : "false",
+             gExec.status.c_str(),
+             gCalcRunning.load() ? "true" : "false",
+             gFill.done, gFill.total,
+             (unsigned long long)gTickMaxUs.load(),
+             (unsigned long long)gHookFps.load());
+    return std::string(tb);
 }
 
 static void *install_hooks(void *) {
@@ -5134,6 +5428,7 @@ static void *install_hooks(void *) {
                         "asset=%d/%d/%d/%d/%d/%d chest=%d base=%lx build=%s\n",
                      r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13,
                      (unsigned long)gBase, FORGE_BUILD_ID); fclose(f); }
+    bt_setup();
     return nullptr;
 }
 

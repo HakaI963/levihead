@@ -1,0 +1,397 @@
+#pragma once
+// ---------------------------------------------------------------------------
+// bt_path_executor.hpp -- continuous, Java-grade path execution.
+//
+// Design goals (explicit task requirements):
+//   * no braking at intermediate Traverse/Diagonal nodes -- the movement axis
+//     stays at full magnitude across node transitions; only the FINAL node is
+//     approached with a distance-scaled axis and a zero-velocity stop.
+//   * sprint 4.5-5.6 blocks/s: joystick axis 0.80 ~ 4.5 b/s (walk), 1.00 ~
+//     5.6 b/s (sprint). Minecraft sprint = 5.612 b/s, walk = 4.317 b/s.
+//   * world-relative steering: forward = cos(relYaw), strafe = sin(relYaw)
+//     with relYaw = desiredYaw - appliedYaw (radians). `strafeSign` flips for
+//     hosts whose positive strafe axis is right rather than left.
+//   * node look-ahead: blend target point toward the next path node while the
+//     current node is close, preventing zig-zag at every block.
+//   * break-before-walk clearance for EVERY movement type, via each movement's
+//     breakCells()/placeCells() (Java Movement.a(BlockStateInterface)).
+//   * anti-wedge: stalled > primaryTimeoutMS (500ms default) -> break the
+//     cells directly ahead at feet/head/above, then pillar out with a
+//     throwaway if allowPlace is true.
+//   * strict arrival (<0.5 blocks) with a zero-velocity final stop.
+//
+// Java references:
+//   PathExecutor.a() [decompiler-skipped] and helpers:
+//     pathing/path/PathExecutor.java:129-176 (sprint-through / overshoot checks)
+//   MovementHelper.a(IPlayerContext, MovementState, BlockPos):511-539
+//   RotationUtils.calcRotationFromVec3d (yaw convention)
+//   PathingBehavior path switching / clearAllKeys: behavior/PathingBehavior.java
+// ---------------------------------------------------------------------------
+#include "bt_movements.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace baritone {
+namespace bt {
+
+// Walking ~4.5 b/s, sprinting ~5.6 b/s on Bedrock's joystick axis.
+static constexpr float kJoyWalk = 0.80f;
+static constexpr float kJoySprint = 1.00f;
+static constexpr float kArrivalRadius = 0.45f;   // strict final arrival (<0.5)
+static constexpr float kNodeRadius = 0.75f;      // intermediate node tolerance
+
+enum class ExecStatus { RUNNING, DONE, NEEDS_REPATH, FAILED };
+
+struct ExecutorContext {
+    const RuntimeSettings *settings = nullptr;
+    PlayerState ps;
+    uint64_t nowMs = 0;
+    bool safeToInterrupt = true;        // PathingCommandType gate
+    bool paused = false;
+};
+
+class PathExecutor {
+public:
+    // strafeSign = +1 matches the existing ForgeHost basis (rxv=-cos, rzv=-sin).
+    // Set to -1 for a host whose positive strafe is camera-right.
+    float strafeSign = 1.0f;
+    float lookaheadWeight = 0.35f;
+
+    PathExecutor() = default;
+    explicit PathExecutor(std::vector<PathStep> steps, BlockPos start = {0, 0, 0})
+        : steps_(std::move(steps)), start_(start) {}
+
+    void setPath(std::vector<PathStep> steps, BlockPos start = {0, 0, 0}) {
+        steps_ = std::move(steps);
+        start_ = start;
+        idx_ = 0;
+        move_.reset();
+        startInit_ = (start.x == 0 && start.y == 0 && start.z == 0) ? false : true;
+        lastProgressMs_ = 0;
+        stuckSinceMs_ = 0;
+        lastBreakMs_ = 0;
+        lastRightClickMs_ = 0;
+        lastJumpMs_ = 0;
+        breakAttempts_ = 0;
+        stepTicks_ = 0;
+        sprintCarry_ = false;
+        status_ = ExecStatus::RUNNING;
+        detail_ = "executing";
+    }
+
+    size_t position() const { return idx_; }
+    bool finished() const { return idx_ >= steps_.size(); }
+    ExecStatus status() const { return status_; }
+    const std::string &detail() const { return detail_; }
+    const MovementState &lastState() const { return last_; }
+    MoveType currentType() const {
+        return idx_ < steps_.size() ? steps_[idx_].type : MoveType::Traverse;
+    }
+
+    // Main entry point -- call once per game tick from OnTick.
+    ExecStatus tick(const ExecutorContext &ctx) {
+        const RuntimeSettings &S = *ctx.settings;
+        if (ctx.paused) { host::stop_move(); return status_; }
+        if (steps_.empty()) { host::stop_move(); status_ = ExecStatus::DONE; return status_; }
+        if (!startInit_) { start_ = ctx.ps.feet(); startInit_ = true; }
+        uint64_t now = ctx.nowMs;
+
+        // Fatal timeouts mirror Settings.failureTimeoutMS / movementTimeoutTicks
+        if (stuckSinceMs_ != 0 && now - stuckSinceMs_ > (uint64_t)S.failureTimeoutMS) {
+            host::stop_move();
+            status_ = ExecStatus::FAILED;
+            detail_ = "failure_timeout";
+            return status_;
+        }
+
+        BlockPos dest{0, 0, 0}, src{0, 0, 0};
+        bool finalStep = true;
+        float horiz = 0.0f;
+        // Consume already-reached intermediate nodes in the SAME tick so the
+        // joystick never drops to zero between adjacent Traverse/Diagonal
+        // nodes ("no braking at intermediate nodes"). Bounded hops guard
+        // against pathological paths.
+        for (int hops = 0; hops < 8; ++hops) {
+            if (idx_ >= steps_.size()) return finish(ctx);
+            dest = steps_[idx_].pos;
+            src = (idx_ == 0) ? start_ : steps_[idx_ - 1].pos;
+            if (!move_ || moveSrc_ != src || moveDest_ != dest) {
+                move_ = makeMovement(steps_[idx_].type, src, dest);
+                moveSrc_ = src; moveDest_ = dest;
+                move_->reset();
+                stepTicks_ = 0;
+            }
+            finalStep = (idx_ + 1 >= steps_.size());
+            float radius = finalStep ? kArrivalRadius : kNodeRadius;
+            int yTol = (ctx.ps.inWater || ctx.ps.inLava) ? 3 : 1;
+            horiz = ctx.ps.flatDist(dest.x, dest.z);
+            BlockPos fp = ctx.ps.feet();
+            bool arrived = (fp == dest) ||
+                           (horiz < radius && std::abs(fp.y - dest.y) <= yTol);
+            if (arrived) {
+                if (finalStep) return finish(ctx);
+                advance(now);                   // continuous flow: no zeroing
+                continue;
+            }
+            break;
+        }
+        ++stepTicks_;
+
+        if (stepTicks_ > S.movementTimeoutTicks) {
+            host::stop_move();
+            status_ = ExecStatus::NEEDS_REPATH;
+            detail_ = "movement_timeout";
+            return status_;
+        }
+
+        // Progress / stall tracking (Java PathExecutor ability-to-progress gate)
+        float moved = std::sqrt((ctx.ps.x - lastX_) * (ctx.ps.x - lastX_) +
+                                (ctx.ps.z - lastZ_) * (ctx.ps.z - lastZ_));
+        if (lastX_ != 1e30 && moved > 0.12) {
+            lastProgressMs_ = now;
+            stuckSinceMs_ = 0;
+            breakAttempts_ = 0;
+        }
+        if (lastX_ == 1e30) { lastX_ = ctx.ps.x; lastZ_ = ctx.ps.z; lastProgressMs_ = now; }
+        if (now - lastProgressMs_ > (uint64_t)S.primaryTimeoutMS) {
+            if (stuckSinceMs_ == 0) stuckSinceMs_ = now;
+        }
+
+        MoveContext mc;
+        mc.s = &S;
+        mc.src = src; mc.dest = dest;
+        mc.dirX = (dest.x > src.x) - (dest.x < src.x);
+        mc.dirZ = (dest.z > src.z) - (dest.z < src.z);
+        mc.ticks = stepTicks_;
+        mc.nowMs = now;
+        mc.ps = ctx.ps;
+        mc.breakCells_ = move_->breakCells(mc);
+        mc.placeCells_ = move_->placeCells(mc);
+        // Java Movement.a(MovementState) safety pass (sneak near hazards),
+        // called by PathExecutor before Movement.update().
+        move_->prepared(mc, last_);
+        last_ = move_->tick(mc, last_);
+        // Sprint continuity across adjacent Traverse/Diagonal/Ascend nodes:
+        // Java PathExecutor keeps sprinting through a path (and has an extra
+        // sprintAscends check for Traverse->Ascend, PathExecutor.java:129-176).
+        if (sprintCarry_ && S.allowSprint &&
+            (steps_[idx_].type == MoveType::Traverse ||
+             steps_[idx_].type == MoveType::Diagonal ||
+             steps_[idx_].type == MoveType::Ascend))
+            last_.sprint = true;
+        sprintCarry_ = last_.sprint;
+        mc.breakCellsSeen = lastBreaks_;
+
+        // Break-before-walk clearance: no walking input while a needed cell is
+        // still occupied. Mirrors Baritone's movement break-cell lists.
+        if (clearCells(mc, S, now) && S.allowBreak) return status_;
+
+        // Place / right-click actions requested by the movement state machine
+        applyClicks(mc, S, now, finalStep);
+
+        applyMotion(ctx, S, dest, finalStep, horiz);
+
+        // Anti-wedge: stall > primaryTimeoutMS -> break front column, then
+        // pillar out (throwaway) if the wedge persists.
+        if (stuckSinceMs_ != 0 && now - stuckSinceMs_ > (uint64_t)S.primaryTimeoutMS)
+            antiWedge(ctx, S, dest, now);
+
+        lastX_ = ctx.ps.x; lastZ_ = ctx.ps.z;
+        return status_;
+    }
+
+private:
+    std::vector<PathStep> steps_;
+    BlockPos start_{0, 0, 0}, moveSrc_{0, 0, 0}, moveDest_{0, 0, 0};
+    bool startInit_ = false;
+    size_t idx_ = 0;
+    std::unique_ptr<IMovement> move_;
+    MovementState last_;
+    std::vector<BlockPos> lastBreaks_;
+    ExecStatus status_ = ExecStatus::RUNNING;
+    std::string detail_ = "idle";
+    uint64_t lastProgressMs_ = 0, stuckSinceMs_ = 0, lastBreakMs_ = 0;
+    uint64_t lastRightClickMs_ = 0, lastJumpMs_ = 0;
+    double lastX_ = 1e30, lastZ_ = 1e30;
+    int breakAttempts_ = 0, stepTicks_ = 0;
+    bool sprintCarry_ = false;
+
+    void advance(uint64_t now) {
+        sprintCarry_ = last_.sprint;
+        ++idx_;
+        move_.reset();
+        stepTicks_ = 0;
+        last_ = MovementState{};
+        lastX_ = 1e30; lastZ_ = 1e30;
+        lastProgressMs_ = now;
+        stuckSinceMs_ = 0;
+        breakAttempts_ = 0;
+        detail_ = "executing";
+    }
+
+    ExecStatus finish(const ExecutorContext &ctx) {
+        host::stop_move();
+        host::zero_velocity();                  // strict zero-velocity final stop
+        idx_ = steps_.size();
+        status_ = ExecStatus::DONE;
+        detail_ = (ctx.ps.flatDist(steps_.empty() ? 0 : steps_.back().pos.x,
+                                   steps_.empty() ? 0 : steps_.back().pos.z) < 0.5)
+                      ? "done" : "done_near";
+        return status_;
+    }
+
+    // Returns true if a break was attempted this tick (skip walking).
+    bool clearCells(MoveContext &mc, const RuntimeSettings &S, uint64_t now) {
+        std::vector<BlockPos> cells = mc.breakCells_;
+        auto places = mc.placeCells_;
+        lastBreaks_.clear();
+        BlockPos fp = mc.ps.feet();
+        for (auto p : cells) {
+            // only cells plausibly in reach; far cells are handled on arrival
+            double d = std::sqrt((p.x + 0.5 - mc.ps.x) * (p.x + 0.5 - mc.ps.x) +
+                                 (p.y + 0.5 - mc.ps.y) * (p.y + 0.5 - mc.ps.y) +
+                                 (p.z + 0.5 - mc.ps.z) * (p.z + 0.5 - mc.ps.z));
+            if (d > 5.0) continue;
+            if (!needs_break(host::block_name(p.x, p.y, p.z), S)) continue;
+            if (in_list(S.blocksToDisallowBreaking, host::block_name(p.x, p.y, p.z))) continue;
+            lastBreaks_.push_back(p);
+            host::stop_move();
+            float yaw = yaw_to(mc.ps.x, mc.ps.y, mc.ps.z, p.x + 0.5, mc.ps.y, p.z + 0.5);
+            float pit = pitch_to(mc.ps.x, mc.ps.y, mc.ps.z, p.x + 0.5, p.y + 0.5, p.z + 0.5);
+            host::set_look(yaw, pit);
+            uint64_t interval = (uint64_t)std::max(1L, S.blockBreakSpeed) * 50ULL;
+            if (now - lastBreakMs_ >= interval) {
+                host::break_block(p.x, p.y, p.z);
+                lastBreakMs_ = now;
+                ++breakAttempts_;
+                lastProgressMs_ = now;          // breaking counts as progress
+            }
+            return true;
+        }
+        // Throwaway placement for bridging / pillaring: the movement state
+        // machine asked for SNEAK + CLICK_RIGHT, or a place cell is unsupported.
+        for (auto p : places) {
+            if (is_standable_name(host::block_name(p.x, p.y, p.z))) continue;
+            if (!mc.hasThrowaway()) continue;
+            uint64_t interval = (uint64_t)std::max(1L, S.rightClickSpeed) * 50ULL;
+            if (now - lastRightClickMs_ < interval) break;
+            host::stop_move();
+            host::place_block(p.x, p.y, p.z);
+            lastRightClickMs_ = now;
+            return true;
+        }
+        (void)fp;
+        return false;
+    }
+
+    void applyClicks(MoveContext &mc, const RuntimeSettings &S, uint64_t now, bool finalStep) {
+        (void)finalStep;
+        if (last_.clickRight) {
+            uint64_t interval = (uint64_t)std::max(1L, S.rightClickSpeed) * 50ULL;
+            if (now - lastRightClickMs_ >= interval) {
+                BlockPos t = mc.dest;
+                for (auto p : mc.placeCells_) { t = p; break; }
+                host::right_click_block(t.x, t.y, t.z);
+                lastRightClickMs_ = now;
+            }
+        }
+        if (last_.clickLeft) {
+            uint64_t interval = (uint64_t)std::max(1L, S.blockBreakSpeed) * 50ULL;
+            if (now - lastBreakMs_ >= interval) {
+                BlockPos t = mc.dest;
+                for (auto p : mc.breakCells_) { t = p; break; }
+                host::break_block(t.x, t.y, t.z);
+                lastBreakMs_ = now;
+            }
+        }
+    }
+
+    void applyMotion(const ExecutorContext &ctx, const RuntimeSettings &S,
+                     BlockPos dest, bool finalStep, float horiz) {
+        // Look-ahead target: blend toward the next node while close to this one.
+        double tx = dest.x + 0.5, tz = dest.z + 0.5;
+        if (lookaheadWeight > 0.0f && idx_ + 1 < steps_.size() && horiz < 1.5f) {
+            BlockPos nxt = steps_[idx_ + 1].pos;
+            tx = tx * (1.0 - lookaheadWeight) + (nxt.x + 0.5) * lookaheadWeight;
+            tz = tz * (1.0 - lookaheadWeight) + (nxt.z + 0.5) * lookaheadWeight;
+        }
+        float desiredYaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, tx, ctx.ps.y, tz);
+
+        // Smooth rotation toward the desired heading, but never let a look
+        // swipe cancel the joystick: steering uses the ACTUAL applied yaw.
+        if (last_.hasTarget) host::set_look(last_.targetYaw, last_.targetPitch);
+        else host::set_look(desiredYaw, 0.0f);
+
+        float rel = angle_diff(desiredYaw, ctx.ps.yaw) * 3.141592653589793f / 180.0f;
+        float mag = (last_.sprint && S.allowSprint) ? kJoySprint : kJoyWalk;
+        if (finalStep && horiz > 0.01f)
+            mag *= std::max(0.12f, std::min(1.0f, horiz / 1.2f));
+
+        // World-relative projection onto the player basis.
+        float fwd = std::cos(rel) * mag;
+        float str = strafeSign * std::sin(rel) * mag;
+        if (last_.back) { fwd = -fwd; }
+        if (last_.left) { str = -std::fabs(str); }
+        if (last_.right) { str = std::fabs(str); }
+        if (ctx.ps.horizontalCollision && std::fabs(rel) > 2.5f) {
+            // keep pushing; Java Baritone re-aims rather than stopping
+            fwd = mag; str = 0.0f;
+        }
+        host::set_move(fwd, str, last_.sprint && S.allowSprint, last_.sneak);
+
+        if (last_.jump && ctx.ps.onGround &&
+            ctx.nowMs - lastJumpMs_ > 250) {
+            host::pulse_jump(0.42f, 150);
+            lastJumpMs_ = ctx.nowMs;
+        }
+    }
+
+    // Java PathExecutor stuck handling + MovementHelper anti-wedge:
+    // break the front column, then pillar out with a throwaway block.
+    void antiWedge(const ExecutorContext &ctx, const RuntimeSettings &S,
+                   BlockPos dest, uint64_t now) {
+        BlockPos fp = ctx.ps.feet();
+        float dx = dest.x + 0.5 - ctx.ps.x, dz = dest.z + 0.5 - ctx.ps.z;
+        int ax = fp.x + ((dest.x > fp.x) - (dest.x < fp.x));
+        int az = fp.z + ((dest.z > fp.z) - (dest.z < fp.z));
+        if (ax == fp.x && az == fp.z) { ax = fp.x + 1; az = fp.z; }
+        bool broke = false;
+        for (int h = 0; h <= 2; h++) {
+            std::string n = host::block_name(ax, fp.y + h, az);
+            if (!needs_break(n, S)) continue;
+            host::set_look(yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,
+                                  ax + 0.5, ctx.ps.y, az + 0.5),
+                           pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,
+                                    ax + 0.5, fp.y + h + 0.5, az + 0.5));
+            host::break_block(ax, fp.y + h, az);
+            broke = true;
+            break;
+        }
+        if (broke) {
+            lastProgressMs_ = now;
+            stuckSinceMs_ = 0;
+            return;
+        }
+        // Pillar out if the wedge persists and a throwaway is available.
+        if (breakAttempts_ >= 3 && S.allowPlace && is_standable_name(host::block_name(fp.x, fp.y - 1, fp.z))) {
+            if (mcHasThrowaway(S)) {
+                host::stop_move();
+                host::place_block(fp.x, fp.y, fp.z);
+                host::pulse_jump(0.42f, 150);
+                lastProgressMs_ = now;
+                stuckSinceMs_ = 0;
+                breakAttempts_ = 0;
+            }
+        }
+        stuckSinceMs_ = now;    // re-arm the failure timeout
+    }
+    static bool mcHasThrowaway(const RuntimeSettings &S) {
+        for (const auto &n : S.acceptableThrowawayItems) if (host::has_item(n)) return true;
+        return false;
+    }
+};
+
+} // namespace bt
+} // namespace baritone
