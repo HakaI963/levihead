@@ -21,6 +21,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cmath>
+#include <sys/resource.h>
 #include <thread>
 #include "baritone_core.hpp"
 #include "baritone_settings.hpp"
@@ -1806,6 +1807,10 @@ struct ExecState {
     uint64_t turnSinceMs = 0;
     int breakAttempts = 0;
     int breakSucceeded = 0;
+    bool direct = false;
+    int directX = 0, directY = 0, directZ = 0;
+    uint64_t directLastBreakMs = 0;
+    uint64_t directStartMs = 0;
     std::string dbgTarget;
     bool dbgBreaking = false;
     std::string dbgBreakName;
@@ -1829,6 +1834,7 @@ static void start_calc() {
     gCalcRunning.store(true);
     gCalcDone.store(false);
     gCalcThread = std::thread([copy, start, spec, view, gen]() mutable {
+        setpriority(PRIO_PROCESS, 0, 10); // never starve the 60 FPS game thread
         auto goal = makeGoal(spec);
         baritone::CalcContext ctx;
         ctx.snap = copy.get();
@@ -2338,6 +2344,7 @@ static void launch_scan(const std::vector<std::string> &targets, int radius, int
     gScanDone.store(false);
     gScanFound = false;
     std::thread([targets, radius, yRange, pos]() mutable {
+        setpriority(PRIO_PROCESS, 0, 10);
         std::unordered_map<baritone::BlockPos, baritone::BlockInfo, baritone::PosHash> copy;
         std::vector<std::string> names;
         {
@@ -2606,10 +2613,96 @@ static void apply_path_tick() {
             gExec.lastProgressMs = mono_ms();
         } else {
             gExec.status = "no_path";
+            // Native fallback: direct swim-steer toward the goal while in water.
+            uintptr_t lp2 = gLocalPlayer.load();
+            bool inWaterNow = false;
+            int wfx = 0, wfy = 0, wfz = 0;
+            if (lp2 && in_maps(lp2 + 0x56c, 12, "r", nullptr)) {
+                float wp[3];
+                memcpy(wp, (void *)(lp2 + 0x56c), 12);
+                wfx = (int)floorf(wp[0]); wfy = (int)floorf(wp[1] - 1.62f); wfz = (int)floorf(wp[2]);
+                uintptr_t bs3 = resolve_block_source();
+                if (bs3) {
+                    uintptr_t bb3 = 0;
+                    inWaterNow = block_name_at(bs3, wfx, wfy, wfz, &bb3) == "minecraft:water" ||
+                                 block_name_at(bs3, wfx, wfy + 1, wfz, &bb3) == "minecraft:water";
+                }
+            }
+            if (inWaterNow && gHasGoal) {
+                gExec.direct = true;
+                gExec.directX = gGoalSpec.x;
+                gExec.directY = gGoalSpec.y;
+                gExec.directZ = gGoalSpec.z;
+                gExec.directStartMs = mono_ms();
+                gExec.status = "direct_swim";
+            }
         }
         if (gCalcThread.joinable()) gCalcThread.join();
     }
     process_tick();
+    if (gExec.direct) {
+        uintptr_t lp = gLocalPlayer.load();
+        if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return;
+        float pos[3];
+        memcpy(pos, (void *)(lp + 0x56c), 12);
+        int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1] - 1.62f), fz = (int)floorf(pos[2]);
+        uint64_t nowD = mono_ms();
+        float tx = gExec.directX + 0.5f - pos[0];
+        float tz = gExec.directZ + 0.5f - pos[2];
+        float ty = (float)gExec.directY - (pos[1] - 1.62f);
+        float hd = sqrtf(tx * tx + tz * tz);
+        if ((hd < 1.2f && fabsf(ty) < 1.5f) || nowD - gExec.directStartMs > 90000) {
+            gExec.direct = false;
+            gNativeMove.store(false);
+            gNativeJump.store(false);
+            gExec.status = (hd < 1.2f) ? "direct_done" : "direct_timeout";
+            return;
+        }
+        // steer in world space relative to the applied yaw
+        float cyaw = 0, cpit = 0;
+        {
+            uintptr_t el = 0;
+            if (ecs_elem(kActorRotVt, 16, el) && in_maps(el, 16, "r", nullptr)) {
+                float vv[4]; memcpy(vv, (void *)el, 16);
+                cyaw = vv[3]; cpit = vv[2];
+            } else read_rot(cpit, cyaw);
+        }
+        float yr = cyaw * 0.0174532925f;
+        float fxv = -sinf(yr), fzv = cosf(yr);
+        float rxv = -cosf(yr), rzv = -sinf(yr);
+        float ux = hd > 0.01f ? tx / hd : 0.0f, uz = hd > 0.01f ? tz / hd : 0.0f;
+        float fwd = ux * fxv + uz * fzv;
+        float str = ux * rxv + uz * rzv;
+        gNativeOffF.store(24); gNativeOffS.store(20);
+        gNativeFwd.store(fwd);
+        gNativeStrafe.store(str);
+        gNativeMove.store(true);
+        if (ty > 0.3f) {
+            gNativeJumpUntilMs.store(nowD + 100000ULL);
+            gNativeJump.store(true);
+        }
+        // clear the cell in front (1-2 deep, 3 high) if solid
+        uintptr_t bs4 = resolve_block_source();
+        if (bs4 && nowD - gExec.directLastBreakMs > 300) {
+            int sdx = (tx > 0.3f) ? 1 : ((tx < -0.3f) ? -1 : 0);
+            int sdz = (tz > 0.3f) ? 1 : ((tz < -0.3f) ? -1 : 0);
+            if (sdx == 0 && sdz == 0) sdx = 1;
+            int baseY = (int)floorf((pos[1] - 1.62f) + 0.35f);
+            for (int depth = 1; depth <= 2; depth++)
+                for (int h = 0; h <= 2; h++) {
+                    int cx2 = fx + sdx * depth, cz2 = fz + sdz * depth, cy2 = baseY + h;
+                    uintptr_t bb = 0;
+                    std::string nm = block_name_at(bs4, cx2, cy2, cz2, &bb);
+                    if (!nameNeedsBreak(nm)) continue;
+                    select_best_tool_for(nm);
+                    break_block_at(cx2, cy2, cz2, face_toward_player(cx2, cy2, cz2));
+                    gExec.directLastBreakMs = nowD;
+                    gExec.breakAttempts++;
+                    h = 99; depth = 99; // one cell per tick budget
+                }
+        }
+        return;
+    }
     if (!gExec.active || gExec.paused) return;
     uintptr_t lp = gLocalPlayer.load();
     if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return;
@@ -2863,23 +2956,40 @@ static void apply_path_tick() {
         gNativeJump.store(true);
     }
     if (now - gExec.lastProgressMs > 1000 && bs) {
-        // anti-wedge: break solids directly ahead at feet/head/above
-        float yr = yawTo * 0.0174532925f; // target yaw
-        float ax = fx + (dxc >= 0 ? 1 : (dxc <= 0 ? -1 : 0));
-        float az = fz + (dzc >= 0 ? 1 : (dzc <= 0 ? -1 : 0));
-        uintptr_t bb = 0;
-        for (int h = 0; h <= 2; h++) {
-            std::string nm = block_name_at(bs, ax, fy + h, az, &bb);
-            if (nameNeedsBreak(nm)) {
-                aim_at_cell(ax, fy + h, az);
+        // anti-wedge escalation: queue the full 2(depth) x 3(height) box
+        // ahead along the movement direction and clear it cell by cell.
+        // baseY is rounded so floating at 56.82 checks 57..59, not 56..58.
+        int baseY = (int)floorf((pos[1] - 1.62f) + 0.35f);
+        int sdx = (dxc > 0.3f) ? 1 : ((dxc < -0.3f) ? -1 : 0);
+        int sdz = (dzc > 0.3f) ? 1 : ((dzc < -0.3f) ? -1 : 0);
+        if (sdx == 0 && sdz == 0) sdx = 1;
+        static std::vector<baritone::BlockPos> wedgeQueue;
+        static uint64_t wedgeFillMs = 0;
+        if (wedgeQueue.empty() || now - wedgeFillMs > 4000) {
+            wedgeQueue.clear();
+            wedgeFillMs = now;
+            for (int depth = 1; depth <= 2; depth++)
+                for (int h = 0; h <= 2; h++)
+                    wedgeQueue.push_back({fx + sdx * depth, baseY + h, fz + sdz * depth});
+            // ceiling directly above the player's head (water pocket lid)
+            wedgeQueue.push_back({fx, baseY + 2, fz});
+            wedgeQueue.push_back({fx, baseY + 3, fz});
+        }
+        while (!wedgeQueue.empty()) {
+            auto c = wedgeQueue.front();
+            uintptr_t bb = 0;
+            std::string nm = block_name_at(bs, c.x, c.y, c.z, &bb);
+            if (!nameNeedsBreak(nm)) { wedgeQueue.erase(wedgeQueue.begin()); continue; }
+            if (now - gExec.lastBreakMs > 300) {
+                aim_at_cell(c.x, c.y, c.z);
                 select_best_tool_for(nm);
-                break_block_at(ax, fy + h, az, face_toward_player(ax, fy + h, az));
+                break_block_at(c.x, c.y, c.z, face_toward_player(c.x, c.y, c.z));
                 gExec.lastBreakMs = now;
                 gExec.lastProgressMs = now;
-                break;
+                gExec.dbgBreakName = nm;
             }
+            break; // one cell per tick budget
         }
-        (void)yr;
     }
     if (now - gExec.lastProgressMs > 3500) {
         gExec.stuckCount++;
@@ -3122,6 +3232,7 @@ static void cmd_baritone(const std::string &raw) {
         gExec.active = false;
         gExec.paused = false;
         gPendingPath = false;
+        gExec.direct = false;
         native_move_off();
         gNativeLook.store(false);
         gExec.status = "cancelled";
@@ -4457,6 +4568,23 @@ static void handle_command(const std::string &cmd) {
         char pb2[64]; read_pos(pb2, sizeof(pb2));
         char bb[256];
         snprintf(bb, sizeof(bb), "{\"ok\":true,\"pos_after\":%s}", pb2);
+        gReply = bb; return;
+    }
+    if (cmd.rfind("lp_pos ", 0) == 0) {
+        float px=0, py=0, pz=0;
+        sscanf(cmd.c_str(), "lp_pos %f %f %f", &px, &py, &pz);
+        uintptr_t el = 0;
+        bool ok = ecs_elem(kStateVectorVt, 36, el) && in_maps(el, 36, "rw", nullptr);
+        if (ok) {
+            float v[9]; memcpy(v, (void *)el, 36);
+            v[0]=px; v[1]=py; v[2]=pz;
+            v[3]=px; v[4]=py; v[5]=pz;
+            v[6]=0; v[7]=0; v[8]=0;
+            memcpy((void *)el, v, 36);
+        }
+        char bb[256];
+        snprintf(bb, sizeof(bb), "{\"ok\":%s,\"pos\":[%.2f,%.2f,%.2f],\"elem\":\"0x%llx\"}",
+                 ok ? "true" : "false", px, py, pz, (unsigned long long)el);
         gReply = bb; return;
     }
     if (cmd.rfind("lp_vel ", 0) == 0) {
