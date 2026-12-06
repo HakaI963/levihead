@@ -1077,6 +1077,11 @@ LP_PROBE(5, 0xaf668a8)
 
 static std::atomic<uint64_t> gTickMaxUs{0};
 static std::atomic<uint64_t> gHookFps{0};
+static std::atomic<uint64_t> gEglSwapHits{0};
+static std::atomic<int> gSwapHookStatus{-1};
+static std::atomic<uint64_t> gOverlayDrawCalls{0};
+static std::atomic<int> gOverlayGlError{-1};
+static std::atomic<float> gOverlayNdc0{0}, gOverlayNdc1{0}, gOverlayNdc2{0};
 static void cmd_lp_state() {
     uintptr_t lp = gLocalPlayer.load();
     if (!lp || !in_maps(lp, 0xd00, "r", nullptr)) {
@@ -1126,9 +1131,16 @@ static void cmd_lp_state() {
     gReply = b;
     {
         char tb[160];
-        snprintf(tb, sizeof(tb), ",\"tick_us_max\":%llu,\"hook_fps\":%llu",
+        snprintf(tb, sizeof(tb), ",\"tick_us_max\":%llu,\"hook_fps\":%llu,"
+                 "\"egl_swap_hits\":%llu,\"overlay_draw_calls\":%llu,\"gl_error\":%d,\"swap_hook\":%d,"
+                 "\"ndc\":[%.3f,%.3f,%.3f]",
                  (unsigned long long)gTickMaxUs.load(),
-                 (unsigned long long)gHookFps.load());
+                 (unsigned long long)gHookFps.load(),
+                 (unsigned long long)gEglSwapHits.load(),
+                 (unsigned long long)gOverlayDrawCalls.load(),
+                 gOverlayGlError.load(),
+                 gSwapHookStatus.load(),
+                 gOverlayNdc0.load(), gOverlayNdc1.load(), gOverlayNdc2.load());
         gReply.insert(gReply.size() - 1, tb);
     }
 }
@@ -2655,6 +2667,7 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
     if (xl < 1e-5f) xl = 1;
     xx /= xl; xy /= xl; xz /= xl;
     float yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    // column-major storage of rows-as-axes: M[row][col] = arr[col*4+row].
     float view[16] = {
         xx, yx, zx, 0,
         xy, yy, zy, 0,
@@ -2673,6 +2686,7 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
 }
 
 static int OnSwapBuffers(void *dpy, void *surface) {
+    gEglSwapHits.fetch_add(1);
     if (!gOverlayInitTried) {
         gOverlayInitTried = true;
         gOverlay.init();
@@ -2706,13 +2720,48 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 hasTarget = gOvHasTarget; target = gOvTarget;
                 hasSel = gOvHasSel; s1 = gOvSel1; s2 = gOvSel2;
             }
+            if (path.empty()) {
+                // debug cross always in front of the eye (projection sanity)
+                float yawr = rot[0] * 0.0174532925f, pitr = rot[1] * 0.0174532925f;
+                float cp = cosf(pitr), sp = sinf(pitr);
+                float fwd[3] = {-sinf(yawr) * cp, -sp, cosf(yawr) * cp};
+                float rgt[3] = {-cosf(yawr), 0.0f, -sinf(yawr)};
+                float upv[3] = {fwd[1] * rgt[2] - fwd[2] * rgt[1],
+                               fwd[2] * rgt[0] - fwd[0] * rgt[2],
+                               fwd[0] * rgt[1] - fwd[1] * rgt[0]};
+                float cx = eye[0] + fwd[0] * 3, cy = eye[1] + fwd[1] * 3, cz = eye[2] + fwd[2] * 3;
+                for (int ax = 0; ax < 3; ax++) {
+                    for (int sgn = -1; sgn <= 1; sgn += 2) {
+                        float ex2 = cx + (ax == 0 ? sgn : 0), ey2 = cy + (ax == 1 ? sgn : 0), ez2 = cz + (ax == 2 ? sgn : 0);
+                        path.push_back(baritone::render::Vec3(cx, cy, cz));
+                        path.push_back(baritone::render::Vec3(ex2, ey2, ez2));
+                    }
+                }
+                (void)upv;
+            }
             baritone::render::OverlaySettings os;
             os.renderPath = gSettings.getBool("renderPath", true);
             os.renderGoal = gSettings.getBool("renderGoal", true);
             os.renderSelectionBoxes = gSettings.getBool("renderSelectionBoxes", true);
+            os.pathDepthTest = false;
+            os.goalDepthTest = false;
+            os.duplicateOnTop = true;
+            os.lineWidth = 4.0f;
             baritone::render::RenderContext rc;
             rc.viewportWidth = vp[2];
             rc.viewportHeight = vp[3];
+            if (!path.empty()) {
+                float px = path[0].x - eye[0], py = path[0].y - eye[1], pz = path[0].z - eye[2];
+                float cx = vpm[0]*px + vpm[4]*py + vpm[8]*pz + vpm[12];
+                float cy = vpm[1]*px + vpm[5]*py + vpm[9]*pz + vpm[13];
+                float cz = vpm[2]*px + vpm[6]*py + vpm[10]*pz + vpm[14];
+                float cw = vpm[3]*px + vpm[7]*py + vpm[11]*pz + vpm[15];
+                if (fabsf(cw) > 1e-4f) {
+                    gOverlayNdc0.store(cx / cw);
+                    gOverlayNdc1.store(cy / cw);
+                    gOverlayNdc2.store(cz / cw);
+                }
+            }
             gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm,
                             path,
                             hasGoal ? std::optional<baritone::render::BlockPos>(goal) : std::nullopt,
@@ -2720,6 +2769,13 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                             std::nullopt,
                             hasSel ? std::optional<baritone::render::BlockPos>(s1) : std::nullopt,
                             os);
+            gOverlayDrawCalls.fetch_add(1);
+            {
+                using GetErrFn = unsigned (*)();
+                static GetErrFn getErr = nullptr;
+                if (!getErr) getErr = (GetErrFn)dlsym(RTLD_DEFAULT, "glGetError");
+                if (getErr) gOverlayGlError.store((int)getErr());
+            }
             if (hasSel) {
                 gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm,
                                 {}, std::nullopt, std::nullopt, std::nullopt,
@@ -2942,6 +2998,12 @@ static void apply_path_tick() {
             cands[nc++] = {tgt.x, tgt.y + 1, tgt.z};
             cands[nc++] = {tgt.x, tgt.y + 2, tgt.z};
         } else if (stType == baritone::MoveType::Downward) {
+            cands[nc++] = {tgt.x, tgt.y, tgt.z};
+        } else if (stType == baritone::MoveType::Pillar) {
+            // swimming/pillaring up: clear the ceiling directly overhead
+            int bY = (int)floorf((pos[1] - 1.62f) + 0.35f);
+            cands[nc++] = {fx, bY + 2, fz};
+            cands[nc++] = {fx, bY + 3, fz};
             cands[nc++] = {tgt.x, tgt.y, tgt.z};
         } else {
             cands[nc++] = {tgt.x, tgt.y, tgt.z};
@@ -5008,8 +5070,16 @@ static void *install_hooks(void *) {
     int r6 = hook((void *)(gBase + FORGE_BLOCK_LOOKUP_RVA), (void *)&cap_blocklookup,
                   &gOrigCapLookup, 200);
     {
-        void *swapFn = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
-        if (swapFn) hook(swapFn, (void *)&OnSwapBuffers, &gOrigSwap, 200);
+        // Verified 16-byte PLT veneer inside libminecraftpe (render agent RE).
+        int rSwap = hook((void *)(gBase + 0x13651f50), (void *)&OnSwapBuffers, &gOrigSwap, 200);
+        gSwapHookStatus.store(rSwap == 0 ? 1 : (rSwap > 0 ? 2 : rSwap));
+        if (!gOrigSwap) {
+            void *swapFn = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
+            if (swapFn) {
+                int r2 = hook(swapFn, (void *)&OnSwapBuffers, &gOrigSwap, 200);
+                gSwapHookStatus.store(10 + r2);
+            }
+        }
     }
     int h0 = hook((void *)(gBase + 0xaf68c88), (void *)&OnLp0, &gOrigLp0, 200);
     int h1 = hook((void *)(gBase + 0xaf67298), (void *)&OnLp1, &gOrigLp1, 200);
