@@ -1804,6 +1804,8 @@ struct ExecState {
     bool touchHeld = false;
     int stuckCount = 0;
     uint64_t turnSinceMs = 0;
+    int breakAttempts = 0;
+    int breakSucceeded = 0;
     std::string dbgTarget;
     bool dbgBreaking = false;
     std::string dbgBreakName;
@@ -1900,6 +1902,30 @@ static std::atomic<bool> gNativeJump{false};
 static std::atomic<bool> gNativeLook{false};
 static std::atomic<float> gNativeYaw{0}, gNativePitch{0};
 
+static void slew_look(float tyaw, float tpitch) {
+    static uint64_t lastSlewMs = 0;
+    uintptr_t el = 0;
+    if (!ecs_elem(kActorRotVt, 16, el) || !in_maps(el, 16, "r", nullptr)) {
+        gNativeYaw.store(tyaw); gNativePitch.store(tpitch); gNativeLook.store(true);
+        return;
+    }
+    float v[4];
+    memcpy(v, (void *)el, 16);
+    float cyaw = v[3], cpitch = v[2];
+    uint64_t now = mono_ms();
+    float dt = lastSlewMs ? (float)(now - lastSlewMs) / 1000.0f : 0.05f;
+    if (dt > 0.2f) dt = 0.2f;
+    if (dt < 0.01f) dt = 0.01f;
+    lastSlewMs = now;
+    float maxStep = 18.0f * dt * 20.0f; // <=18 deg/tick at 20Hz
+    float dyaw = angle_diff(tyaw, cyaw);
+    float dpit = tpitch - cpitch;
+    if (dyaw > maxStep) dyaw = maxStep; if (dyaw < -maxStep) dyaw = -maxStep;
+    if (dpit > maxStep) dpit = maxStep; if (dpit < -maxStep) dpit = -maxStep;
+    float ny = cyaw + dyaw, np = cpitch + dpit;
+    gNativeYaw.store(ny); gNativePitch.store(np); gNativeLook.store(true);
+}
+
 static void apply_native_tick() {
     if (gNativeMove.load()) {
         uintptr_t el = 0;
@@ -1933,10 +1959,12 @@ extern "C" {
 __attribute__((visibility("hidden"))) void *gOrigRotWrite = nullptr;
 __attribute__((visibility("hidden"))) void *gOrigRotWrite2 = nullptr;
 __attribute__((visibility("hidden"))) void *gOrigRotWrite3 = nullptr;
+__attribute__((visibility("hidden"))) void *gOrigRotWrite4 = nullptr;
 }
 extern "C" void rot_write_hook();
 extern "C" void rot_write_hook2();
 extern "C" void rot_write_hook3();
+extern "C" void rot_write_hook4();
 extern "C" void rot_write_handler() {
     if (!gNativeLook.load()) return;
     uintptr_t el = 0;
@@ -2706,6 +2734,12 @@ static void apply_path_tick() {
             else if (fabsf(bdx) > fabsf(bdz)) face = (bdx > 0 ? 4 : 5);
             else face = (bdz > 0 ? 2 : 3);
             break_block_at(breakX, breakY, breakZ, face);
+            gExec.breakAttempts++;
+            {
+                uintptr_t cb = 0;
+                if (resolve_block_source() && block_name_at(resolve_block_source(), breakX, breakY, breakZ, &cb) == "minecraft:air")
+                    gExec.breakSucceeded++;
+            }
             gExec.lastBreakMs = now;
             gExec.lastProgressMs = now;
         }
@@ -2755,26 +2789,31 @@ static void apply_path_tick() {
     }
     {
         float cyaw2 = 0, cpit2 = 0;
-        float fwd = 1.0f, str = 0.0f;
         float hl = sqrtf(dxc * dxc + dzc * dzc);
+        bool haveRot = false;
         {
             uintptr_t el2 = 0;
             if (ecs_elem(kActorRotVt, 16, el2) && in_maps(el2, 16, "r", nullptr)) {
                 float vv[4];
                 memcpy(vv, (void *)el2, 16);
-                cyaw2 = vv[3]; // prev_yaw = applied yaw
+                cyaw2 = vv[3]; // applied yaw the physics will use
                 cpit2 = vv[2];
-            } else if (read_rot(cpit2, cyaw2)) {
-            } else {
-                cyaw2 = yawTo;
-            }
-            if (hl > 0.01f) {
-            float yr = cyaw2 * 0.0174532925f;
-            float fxv = -sinf(yr), fzv = cosf(yr);
-            float rxv = -cosf(yr), rzv = -sinf(yr);
-            float ux = dxc / hl, uz = dzc / hl;
-            fwd = ux * fxv + uz * fzv;
-            str = ux * rxv + uz * rzv;
+                haveRot = true;
+            } else if (read_rot(cpit2, cyaw2)) haveRot = true;
+            if (!haveRot) cyaw2 = yawTo;
+        }
+        // world-relative steering: project desired world motion onto the
+        // player's basis at the ACTUAL yaw -> laser-straight despite jitter.
+        float yr = cyaw2 * 0.0174532925f;
+        float fxv = -sinf(yr), fzv = cosf(yr);
+        float rxv = -cosf(yr), rzv = -sinf(yr);
+        float ux = hl > 0.01f ? dxc / hl : 0.0f;
+        float uz = hl > 0.01f ? dzc / hl : 0.0f;
+        float fwd = ux * fxv + uz * fzv;
+        float str = ux * rxv + uz * rzv;
+        if (fabsf(fwd) > 0.01f || fabsf(str) > 0.01f) {
+            float norm = 1.0f / sqrtf(fwd * fwd + str * str);
+            fwd *= norm; str *= norm;
         }
         if (gExec.idx + 1 >= gExec.steps.size() && hl > 0.01f) {
             float sc = hl / 1.2f;
@@ -2788,10 +2827,8 @@ static void apply_path_tick() {
         gNativeMove.store(true);
         gExec.touchHeld = true;
     }
-    }
-    gNativeYaw.store(yawTo);
-    gNativePitch.store(0.0f);
-    gNativeLook.store(true);
+    // smooth rotation toward target (no snap tug-of-war)
+    slew_look(yawTo, 0.0f);
     // jump for ascend / stuck
     bool inWater = false;
     if (bs) { uintptr_t bb = 0; inWater = block_name_at(bs, fx, fy, fz, &bb) == "minecraft:water"; }
@@ -2819,6 +2856,25 @@ static void apply_path_tick() {
     if (inWater && now - gExec.lastJumpMs > 500) {
         vel_pulse_y(0.35f, 320);
         gExec.lastJumpMs = now;
+    }
+    if (now - gExec.lastProgressMs > 1000 && bs) {
+        // anti-wedge: break solids directly ahead at feet/head/above
+        float yr = yawTo * 0.0174532925f; // target yaw
+        float ax = fx + (dxc >= 0 ? 1 : (dxc <= 0 ? -1 : 0));
+        float az = fz + (dzc >= 0 ? 1 : (dzc <= 0 ? -1 : 0));
+        uintptr_t bb = 0;
+        for (int h = 0; h <= 2; h++) {
+            std::string nm = block_name_at(bs, ax, fy + h, az, &bb);
+            if (nameNeedsBreak(nm)) {
+                aim_at_cell(ax, fy + h, az);
+                select_best_tool_for(nm);
+                break_block_at(ax, fy + h, az, face_toward_player(ax, fy + h, az));
+                gExec.lastBreakMs = now;
+                gExec.lastProgressMs = now;
+                break;
+            }
+        }
+        (void)yr;
     }
     if (now - gExec.lastProgressMs > 3500) {
         gExec.stuckCount++;
@@ -4349,6 +4405,14 @@ static void handle_command(const std::string &cmd) {
         catch (...) { gReply = "{\"ok\":false,\"error\":\"baritone_cmd exception\"}"; }
         return;
     }
+    if (cmd.rfind("lp_look_slew ", 0) == 0) {
+        float yy = 0, pp = 0;
+        sscanf(cmd.c_str(), "lp_look_slew %f %f", &yy, &pp);
+        slew_look(yy, pp);
+        char bb[192];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"target_yaw\":%.3f}", yy);
+        gReply = bb; return;
+    }
     if (cmd.rfind("lp_look_native ", 0) == 0) {
         float yv = 0, pv = 0;
         sscanf(cmd.c_str(), "lp_look_native %f %f", &yv, &pv);
@@ -4671,6 +4735,7 @@ static void *install_hooks(void *) {
     int hrw = hook((void *)(gBase + 0xcdd4394), (void *)&rot_write_hook, &gOrigRotWrite, 200);
     int hrw2 = hook((void *)(gBase + 0xcd16228), (void *)&rot_write_hook2, &gOrigRotWrite2, 200);
     int hrw3 = hook((void *)(gBase + 0xbd7b76c), (void *)&rot_write_hook3, &gOrigRotWrite3, 200);
+    int hrw4 = hook((void *)(gBase + 0x96b5d40), (void *)&rot_write_hook4, &gOrigRotWrite4, 200);
     // RAM asset overlay: hook every imported AAsset* entry point (WTMB-proven
     // PLT stubs). Detours fall through untouched when no overlay matches.
     int r7 = hook((void *)(gBase + 0x13668ee0), (void *)&asset_open_detour,
