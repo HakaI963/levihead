@@ -21,6 +21,9 @@
 #include <cctype>
 #include <cstdint>
 #include <cmath>
+#include <thread>
+#include "baritone_core.hpp"
+#include "baritone_settings.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1487,6 +1490,7 @@ static std::atomic<int> gTouchPhase{0};
 static std::atomic<uint64_t> gTouchNextMs{0};
 static std::atomic<uint64_t> gTouchDeadlineMs{0};
 static std::atomic<int> gTouchDragY{325};
+static std::atomic<int> gTouchDragX{300};
 static std::atomic<int> gTouchX{150};
 static std::atomic<int> gTouchY0{390};
 
@@ -1503,14 +1507,14 @@ static void apply_touch_tick() {
         gTouchNextMs.store(now + 150);
     } else if (ph == 1) {
         if (now < gTouchNextMs.load()) return;
-        snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"move\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchX.load(), gTouchDragY.load());
+        snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"move\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchDragX.load(), gTouchDragY.load());
         engine_rpc(b);
         gTouchPhase.store(2);
         gTouchNextMs.store(now);
     } else if (ph == 2) {
         if (now < gTouchDeadlineMs.load()) {
             if (now >= gTouchNextMs.load()) {
-                snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"move\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchX.load(), gTouchDragY.load());
+                snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"move\",\"index\":0,\"pointers\":[[0,%d,%d]]}", gTouchDragX.load(), gTouchDragY.load());
                 engine_rpc(b);
                 gTouchNextMs.store(now + 50);
             }
@@ -1540,6 +1544,919 @@ static void cmd_lp_move_touch(const std::string &cmd) {
         "{\"ok\":true,\"pos_before\":%s,\"ms\":%d,\"started\":true}",
         pb, ms);
     gReply = out;
+}
+
+
+/* ---- Baritone Milestone 2: snapshot + A* worker + executor ----------------
+ * Snapshot filled on the tick thread via BlockSource slot2 (block_name_at);
+ * A* runs on a worker thread over a snapshot copy at 60 FPS. Executor ticks
+ * in OnTick driving look (apply_look_tick), joystick (apply_touch_tick),
+ * jump pulses and GameMode breaks. */
+static baritone::SettingsRegistry gSettings;
+static baritone::Snapshot gSnap;
+static std::mutex gSnapMutex;
+static std::unordered_map<std::string, int> gSnapNameIds;
+
+struct FillState {
+    bool active = false;
+    int x0=0,x1=0,y0=0,y1=0,z0=0,z1=0;
+    int cx=0,cy=0,cz=0;
+    int total=0, done=0;
+};
+static FillState gFill;
+static bool gFillDone = false;
+
+static void fill_start(int x0,int x1,int y0,int y1,int z0,int z1) {
+    gFill = FillState();
+    gFill.active = true;
+    gFill.x0 = x0; gFill.x1 = x1; gFill.y0 = y0; gFill.y1 = y1; gFill.z0 = z0; gFill.z1 = z1;
+    gFill.cx = x0; gFill.cy = y0; gFill.cz = z0;
+    gFill.total = (x1-x0+1) * (y1-y0+1) * (z1-z0+1);
+    gFill.done = 0;
+    gFillDone = false;
+    std::lock_guard<std::mutex> lk(gSnapMutex);
+    gSnap.cells.clear();
+    gSnap.minY = -64; gSnap.maxY = 320;
+}
+
+static void fill_step() {
+    if (!gFill.active) return;
+    uintptr_t bs = resolve_block_source();
+    if (!bs) return;
+    std::lock_guard<std::mutex> lk(gSnapMutex);
+    int budget = 1500;
+    while (budget-- > 0 && gFill.done < gFill.total) {
+        int x = gFill.cx, y = gFill.cy, z = gFill.cz;
+        uintptr_t blk = 0;
+        std::string nm = block_name_at(bs, x, y, z, &blk);
+        if (!nm.empty()) {
+            int id;
+            auto it = gSnapNameIds.find(nm);
+            if (it == gSnapNameIds.end()) {
+                id = (int)gSnap.names.size();
+                gSnapNameIds.emplace(nm, id);
+                gSnap.names.push_back(nm);
+            } else id = it->second;
+            baritone::BlockInfo bi = baritone::classify(nm);
+            bi.nameId = id;
+            gSnap.cells[baritone::snapKey(x, y, z)] = bi;
+        }
+        gFill.done++;
+        gFill.cx++;
+        if (gFill.cx > gFill.x1) { gFill.cx = gFill.x0; gFill.cy++; }
+        if (gFill.cy > gFill.y1) { gFill.cy = gFill.y0; gFill.cz++; }
+        if (gFill.cz > gFill.z1) { gFill.cz = gFill.z0; }
+    }
+    if (gFill.done >= gFill.total) { gFill.active = false; gFillDone = true; }
+}
+
+static baritone::SettingsView viewFromRegistry() {
+    gSettings.ensureInit();
+    baritone::SettingsView v;
+    auto &R = gSettings;
+    v.allowBreak = R.getBool("allowBreak", true);
+    v.allowPlace = R.getBool("allowPlace", true);
+    v.allowSprint = R.getBool("allowSprint", true);
+    v.allowParkour = R.getBool("allowParkour", false);
+    v.allowParkourPlace = R.getBool("allowParkourPlace", false);
+    v.allowParkourAscend = R.getBool("allowParkourAscend", true);
+    v.allowDiagonalDescend = R.getBool("allowDiagonalDescend", false);
+    v.allowDiagonalAscend = R.getBool("allowDiagonalAscend", false);
+    v.allowDownward = R.getBool("allowDownward", true);
+    v.allowVines = R.getBool("allowVines", false);
+    v.allowWalkOnBottomSlab = R.getBool("allowWalkOnBottomSlab", true);
+    v.allowWalkOnMagmaBlocks = R.getBool("allowWalkOnMagmaBlocks", false);
+    v.assumeWalkOnWater = R.getBool("assumeWalkOnWater", false);
+    v.assumeWalkOnLava = R.getBool("assumeWalkOnLava", false);
+    v.avoidUpdatingFallingBlocks = R.getBool("avoidUpdatingFallingBlocks", true);
+    v.strictLiquidCheck = R.getBool("strictLiquidCheck", false);
+    v.allowPlaceInFluidsSource = R.getBool("allowPlaceInFluidsSource", true);
+    v.allowPlaceInFluidsFlow = R.getBool("allowPlaceInFluidsFlow", true);
+    v.allowJumpAtBuildLimit = R.getBool("allowJumpAtBuildLimit", false);
+    v.blockPlacementPenalty = R.getDouble("blockPlacementPenalty", 20.0);
+    v.blockBreakAdditionalPenalty = R.getDouble("blockBreakAdditionalPenalty", 2.0);
+    v.jumpPenalty = R.getDouble("jumpPenalty", 2.0);
+    v.walkOnWaterOnePenalty = R.getDouble("walkOnWaterOnePenalty", 3.0);
+    v.backtrackCostFavoringCoefficient = R.getDouble("backtrackCostFavoringCoefficient", 0.5);
+    v.costHeuristic = R.getDouble("costHeuristic", 3.563);
+    v.maxFallHeightNoWater = (int)R.getLong("maxFallHeightNoWater", 3);
+    v.maxFallHeightBucket = (int)R.getLong("maxFallHeightBucket", 20);
+    v.axisHeight = (int)R.getLong("axisHeight", 120);
+    v.primaryTimeoutMS = R.getLong("primaryTimeoutMS", 500);
+    v.failureTimeoutMS = R.getLong("failureTimeoutMS", 2000);
+    v.pathingMaxChunkBorderFetch = (int)R.getLong("pathingMaxChunkBorderFetch", 50);
+    v.minimumImprovementRepropagation = R.getBool("minimumImprovementRepropagation", true);
+    v.blocksToAvoid = R.getList("blocksToAvoid");
+    v.allowBreakAnyway = R.getList("allowBreakAnyway");
+    v.blocksToDisallowBreaking = R.getList("blocksToDisallowBreaking");
+    // hasThrowaway: any hotbar/inventory ItemStack with a Block* (stack +0x18)
+    v.hasThrowaway = false;
+    uintptr_t lp = gLocalPlayer.load();
+    if (lp && in_maps(lp + 0xc48, 8, "r", nullptr)) {
+        uintptr_t inv = *(uintptr_t *)(lp + 0xc48);
+        if (inv && in_maps(inv + 0x148, 8, "r", nullptr)) {
+            uintptr_t begin = *(uintptr_t *)(inv + 0x140);
+            if (begin && in_maps(begin, 8, "r", nullptr)) {
+                for (int slot = 0; slot < 36; slot++) {
+                    uintptr_t a = begin + (uintptr_t)slot * 152;
+                    if (!in_maps(a + 0x18, 8, "r", nullptr)) break;
+                    uintptr_t blk = *(uintptr_t *)(a + 0x18);
+                    if (blk && in_maps(blk, 8, "r", nullptr)) { v.hasThrowaway = true; break; }
+                }
+            }
+        }
+    }
+    return v;
+}
+
+struct GoalSpec {
+    int type = 0; //0 block 1 xz 2 ylevel 3 near 4 twoblocks 5 gettoblock 6 axis 7 inverted(block/xz/ylvl inside)
+    int x = 0, y = 0, z = 0, range = 1;
+    std::string desc;
+};
+static std::unique_ptr<baritone::Goal> makeGoal(const GoalSpec &sp) {
+    using namespace baritone;
+    switch (sp.type) {
+        case 0: return std::make_unique<GoalBlock>(sp.x, sp.y, sp.z);
+        case 1: return std::make_unique<GoalXZ>(sp.x, sp.z);
+        case 2: return std::make_unique<GoalYLevel>(sp.y);
+        case 3: return std::make_unique<GoalNear>(sp.x, sp.y, sp.z, sp.range);
+        case 4: return std::make_unique<GoalTwoBlocks>(sp.x, sp.y, sp.z);
+        case 5: return std::make_unique<GoalGetToBlock>(sp.x, sp.y, sp.z);
+        case 6: { auto g = std::make_unique<GoalAxis>(); g->axisHeight = (int)gSettings.getLong("axisHeight", 120); return g; }
+        default: return std::make_unique<GoalBlock>(sp.x, sp.y, sp.z);
+    }
+}
+
+static std::atomic<bool> gCalcRunning{false};
+static std::atomic<bool> gCalcDone{false};
+static std::atomic<uint64_t> gCalcGen{0};
+static baritone::PathResult gCalcResult;
+static std::mutex gCalcMutex;
+static std::thread gCalcThread;
+static GoalSpec gPendingSpec;
+static bool gPendingPath = false;
+static GoalSpec gGoalSpec;
+static bool gHasGoal = false;
+
+
+/* Executor */
+struct ExecState {
+    bool active = false;
+    bool paused = false;
+    std::vector<baritone::PathStep> steps;
+    size_t idx = 0;
+    int repaths = 0;
+    std::string status = "idle";
+    float lastX = 0, lastZ = 0;
+    uint64_t lastProgressMs = 0;
+    uint64_t lastBreakMs = 0;
+    uint64_t lastJumpMs = 0;
+    bool touchHeld = false;
+    int stuckCount = 0;
+    std::string dbgTarget;
+    bool dbgBreaking = false;
+    std::string dbgBreakName;
+};
+static ExecState gExec;
+
+static void start_calc() {
+    if (gCalcThread.joinable()) gCalcThread.join();
+    baritone::Snapshot copy;
+    {
+        std::lock_guard<std::mutex> lk(gSnapMutex);
+        copy = gSnap;
+    }
+    uintptr_t lp = gLocalPlayer.load();
+    float p[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+    baritone::BlockPos start{(int)floorf(p[0]), (int)floorf(p[1]), (int)floorf(p[2])};
+    baritone::SettingsView view = viewFromRegistry();
+    GoalSpec spec = gPendingSpec;
+    uint64_t gen = gCalcGen.load();
+    gCalcRunning.store(true);
+    gCalcDone.store(false);
+    gCalcThread = std::thread([copy = std::move(copy), start, spec, view, gen]() mutable {
+        auto goal = makeGoal(spec);
+        baritone::CalcContext ctx;
+        ctx.snap = &copy;
+        ctx.s = view;
+        ctx.hasWaterBucket = false;
+        if (spec.type == 7) {
+            GoalSpec inner = spec; inner.type = 0;
+            auto ig = makeGoal(inner);
+            baritone::GoalInverted inv(ig.get());
+            auto r = baritone::calculatePath(ctx, start, inv);
+            std::lock_guard<std::mutex> lk(gCalcMutex);
+            if (gen == gCalcGen.load()) { gCalcResult = std::move(r); gCalcDone.store(true); }
+        } else {
+            auto r = baritone::calculatePath(ctx, start, *goal);
+            std::lock_guard<std::mutex> lk(gCalcMutex);
+            if (gen == gCalcGen.load()) { gCalcResult = std::move(r); gCalcDone.store(true); }
+        }
+        gCalcRunning.store(false);
+    });
+}
+
+static void start_pathfinding(const GoalSpec &spec) {
+    gPendingSpec = spec;
+    gPendingPath = true;
+    gGoalSpec = spec; gHasGoal = true;
+    uintptr_t lp = gLocalPlayer.load();
+    float p[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+    int sx = (int)floorf(p[0]), sy = (int)floorf(p[1]), sz = (int)floorf(p[2]);
+    int gx = spec.x, gy = spec.y, gz = spec.z;
+    if (spec.type == 1) { gy = sy; }
+    if (spec.type == 2) { gx = sx; gz = sz; }
+    int x0 = std::min(sx, gx) - 28, x1 = std::max(sx, gx) + 28;
+    int z0 = std::min(sz, gz) - 28, z1 = std::max(sz, gz) + 28;
+    int y0 = std::min(sy, gy) - 10, y1 = std::max(sy, gy) + 12;
+    fill_start(x0, x1, y0, y1, z0, z1);
+    gExec.status = "filling";
+    gExec.active = false;
+}
+
+
+static void touch_release_now() {
+    int ph = gTouchPhase.load();
+    if (ph == 1 || ph == 2) {
+        char b[256];
+        snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"up\",\"index\":0,\"pointers\":[[0,%d,%d]]}",
+                 gTouchDragX.load(), gTouchDragY.load());
+        engine_rpc(b);
+    }
+    gTouchPhase.store(3);
+    gTouchActive.store(false);
+    gExec.touchHeld = false;
+}
+
+/* Jump pulse: touch down at jump button (1775,430) pointer id 1 for ~200ms. */
+static std::atomic<bool> gJumpActive{false};
+static std::atomic<uint64_t> gJumpUntilMs{0};
+static std::atomic<bool> gJumpDownSent{false};
+static void apply_jump_tick() {
+    if (!gJumpActive.load()) return;
+    uint64_t now = mono_ms();
+    bool joyHeld = gTouchActive.load() && gTouchPhase.load() >= 1;
+    if (!gJumpDownSent.load()) {
+        char b[384];
+        if (joyHeld)
+            snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"pointer_down\",\"index\":1,\"pointers\":[[0,%d,%d],[1,1775,430]]}",
+                     gTouchDragX.load(), gTouchDragY.load());
+        else
+            snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"down\",\"index\":0,\"pointers\":[[1,1775,430]]}");
+        engine_rpc(b);
+        gJumpDownSent.store(true);
+    }
+    if (now >= gJumpUntilMs.load()) {
+        char b[384];
+        if (joyHeld)
+            snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"pointer_up\",\"index\":1,\"pointers\":[[0,%d,%d],[1,1775,430]]}",
+                     gTouchDragX.load(), gTouchDragY.load());
+        else
+            snprintf(b, sizeof(b), "{\"action\":\"touch\",\"kind\":\"up\",\"index\":0,\"pointers\":[[1,1775,430]]}");
+        engine_rpc(b);
+        gJumpDownSent.store(false);
+        gJumpActive.store(false);
+    }
+}
+static void jump_pulse() {
+    gJumpUntilMs.store(mono_ms() + 200);
+    gJumpDownSent.store(false);
+    gJumpActive.store(true);
+}
+
+static bool break_block_at(int x, int y, int z, int face) {
+    uintptr_t lp = gLocalPlayer.load();
+    uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
+        ? *(uintptr_t *)(lp + 0xa08) : 0;
+    if (!gm || !in_maps(gm, 8, "r", nullptr)) return false;
+    uintptr_t vt = *(uintptr_t *)gm;
+    struct { int x, y, z; } pos = {x, y, z};
+    unsigned char f = (unsigned char)face, has = 0;
+    uintptr_t fn2 = in_maps(vt + 2 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 2 * 8) : 0;
+    uintptr_t fn3 = in_maps(vt + 3 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 3 * 8) : 0;
+    uintptr_t fn4 = in_maps(vt + 4 * 8, 8, "r", "mc") ? *(uintptr_t *)(vt + 4 * 8) : 0;
+    if (fn2 && in_maps(fn2, 4, "x", "mc"))
+        ((void (*)(void *, void *, unsigned char, unsigned char *))fn2)((void *)gm, &pos, f, &has);
+    if (fn4 && in_maps(fn4, 4, "x", "mc")) {
+        float pp[3] = {0, 0, 0};
+        ((void (*)(void *, void *, unsigned char, void *, unsigned char *))fn4)((void *)gm, &pos, f, pp, &has);
+    }
+    if (fn3 && in_maps(fn3, 4, "x", "mc"))
+        ((void (*)(void *, void *, unsigned char))fn3)((void *)gm, &pos, f);
+    return true;
+}
+
+static bool nameNeedsBreak(const std::string &nm) {
+    if (nm.empty() || nm == "minecraft:air" || nm == "minecraft:cave_air") return false;
+    auto bi = baritone::classify(nm);
+    if (bi.flags & (baritone::BF_AIR | baritone::BF_PASSABLE | baritone::BF_WATER)) return false;
+    if (bi.flags & baritone::BF_LAVA) return false;
+    if (bi.flags & baritone::BF_CLIMBABLE) return false;
+    return true;
+}
+
+static void apply_path_tick() {
+    fill_step();
+    if (gFillDone && gPendingPath && !gCalcRunning.load()) {
+        gPendingPath = false;
+        start_calc();
+        gExec.status = "calculating";
+    }
+    if (gCalcDone.load()) {
+        baritone::PathResult r;
+        {
+            std::lock_guard<std::mutex> lk(gCalcMutex);
+            r = std::move(gCalcResult);
+        }
+        gCalcDone.store(false);
+        if (!r.steps.empty()) {
+            gExec.steps = std::move(r.steps);
+            gExec.idx = 0;
+            gExec.active = true;
+            gExec.paused = false;
+            gExec.repaths = 0;
+            gExec.stuckCount = 0;
+            gExec.status = r.success ? "executing" : "executing_partial";
+            uintptr_t lp = gLocalPlayer.load();
+            float p[3] = {0,0,0};
+            if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
+            gExec.lastX = p[0]; gExec.lastZ = p[2];
+            gExec.lastProgressMs = mono_ms();
+        } else {
+            gExec.status = "no_path";
+        }
+        if (gCalcThread.joinable()) gCalcThread.join();
+    }
+    if (!gExec.active || gExec.paused) return;
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return;
+    float pos[3];
+    memcpy(pos, (void *)(lp + 0x56c), 12);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1]), fz = (int)floorf(pos[2]);
+    if (gExec.idx >= gExec.steps.size()) {
+        touch_release_now();
+        gLookActive.store(false);
+        gExec.active = false;
+        gExec.status = "done";
+        return;
+    }
+    baritone::BlockPos tgt = gExec.steps[gExec.idx].pos;
+    {
+        char tb[128];
+        snprintf(tb, sizeof(tb), "%d,%d,%d %s", tgt.x, tgt.y, tgt.z,
+                 baritone::MoveNames::str(gExec.steps[gExec.idx].type));
+        gExec.dbgTarget = tb;
+    }
+    float dxc = (tgt.x + 0.5f) - pos[0], dzc = (tgt.z + 0.5f) - pos[2];
+    float horiz = sqrtf(dxc * dxc + dzc * dzc);
+    if (fx == tgt.x && fy == tgt.y && fz == tgt.z) {
+        gExec.idx++;
+        gExec.lastProgressMs = mono_ms();
+        gExec.lastX = pos[0]; gExec.lastZ = pos[2];
+        gExec.stuckCount = 0;
+        return;
+    }
+    {
+        float ddx = (tgt.x + 0.5f) - pos[0], ddz = (tgt.z + 0.5f) - pos[2];
+        int dyTol = 1;
+        {
+            uintptr_t bs0 = resolve_block_source();
+            if (bs0) {
+                uintptr_t bb = 0;
+                if (block_name_at(bs0, tgt.x, tgt.y, tgt.z, &bb) == "minecraft:water" ||
+                    block_name_at(bs0, fx, fy, fz, &bb) == "minecraft:water")
+                    dyTol = 3;
+            }
+        }
+        if (sqrtf(ddx*ddx + ddz*ddz) < 0.75f && std::abs(fy - tgt.y) <= dyTol) {
+            gExec.idx++;
+            gExec.lastProgressMs = mono_ms();
+            gExec.lastX = pos[0]; gExec.lastZ = pos[2];
+            gExec.stuckCount = 0;
+            return;
+        }
+    }
+    float eyeY = pos[1] + 1.62f;
+    float yawTo = atan2f(-dxc, dzc) * 57.2957795f;
+    uint64_t now = mono_ms();
+    // progress tracking
+    float pdx = pos[0] - gExec.lastX, pdz = pos[2] - gExec.lastZ;
+    if (sqrtf(pdx * pdx + pdz * pdz) > 0.3f) {
+        gExec.lastProgressMs = now;
+        gExec.lastX = pos[0]; gExec.lastZ = pos[2];
+        gExec.stuckCount = 0;
+    }
+    // break check on target feet/head cells
+    uintptr_t bs = resolve_block_source();
+    bool breaking = false;
+    int breakX = tgt.x, breakY = tgt.y, breakZ = tgt.z;
+    if (bs) {
+        uintptr_t blk = 0;
+        std::string nf = block_name_at(bs, tgt.x, tgt.y, tgt.z, &blk);
+        std::string nh = block_name_at(bs, tgt.x, tgt.y + 1, tgt.z, &blk);
+        if (nameNeedsBreak(nf)) { breaking = true; }
+        else if (nameNeedsBreak(nh)) { breaking = true; breakY = tgt.y + 1; }
+    }
+    gExec.dbgBreaking = breaking;
+    { uintptr_t bb = 0; gExec.dbgBreakName = bs ? block_name_at(bs, breakX, breakY, breakZ, &bb) : std::string("?"); }
+    float bcx = breakX + 0.5f, bcy = breakY + 0.5f, bcz = breakZ + 0.5f;
+    float bdx = bcx - pos[0], bdy = bcy - eyeY, bdz = bcz - pos[2];
+    float distBC = sqrtf(bdx * bdx + bdy * bdy + bdz * bdz);
+    float pitchTo = atan2f(-bdy, sqrtf(bdx * bdx + bdz * bdz)) * 57.2957795f;
+    if (breaking && distBC < 5.0f) {
+        if (gExec.touchHeld) touch_release_now();
+        gLookTYaw.store(yawTo);
+        gLookTPitch.store(pitchTo);
+        gLookActive.store(true);
+        if (now - gExec.lastBreakMs > 350) {
+            // (progress timer also refreshed below; ineffective breaks
+            // are caught by repath when the same step stalls pos progress)
+            int face = 1;
+            if (breakY > fy) face = 0;
+            else if (breakY < fy) face = 1;
+            else if (fabsf(bdx) > fabsf(bdz)) face = (bdx > 0 ? 4 : 5);
+            else face = (bdz > 0 ? 2 : 3);
+            break_block_at(breakX, breakY, breakZ, face);
+            gExec.lastBreakMs = now;
+            gExec.lastProgressMs = now;
+        }
+        return;
+    }
+    // walk: only look-swipe when badly misaligned (a swipe gesture cancels
+    // the joystick pointer, so never swipe while walking)
+    {
+        float cyaw = 0, cpit = 0;
+        if (read_rot(cpit, cyaw)) {
+            float yerr = fabsf(angle_diff(yawTo, cyaw));
+            if (yerr > 40.0f) {
+                if (gExec.touchHeld) touch_release_now();
+                gLookTYaw.store(yawTo);
+                gLookTPitch.store(0.0f);
+                gLookActive.store(true);
+                gExec.lastProgressMs = now;
+                return;
+            }
+        }
+        gLookActive.store(false);
+    }
+    gTouchX.store(300); gTouchY0.store(800);
+    {
+        float cyaw2 = 0, cpit2 = 0;
+        float fwd = 1.0f, str = 0.0f;
+        float hl = sqrtf(dxc * dxc + dzc * dzc);
+        if (hl > 0.01f && read_rot(cpit2, cyaw2)) {
+            float yr = cyaw2 * 0.0174532925f;
+            float fxv = -sinf(yr), fzv = cosf(yr);
+            float rxv = -cosf(yr), rzv = -sinf(yr);
+            float ux = dxc / hl, uz = dzc / hl;
+            fwd = ux * fxv + uz * fzv;
+            str = ux * rxv + uz * rzv;
+        }
+        int dragX = 300 + (int)(str * 170.0f);
+        int dragY = 800 - (int)(fwd * 230.0f);
+        if (dragX < 130) dragX = 130; if (dragX > 470) dragX = 470;
+        if (dragY < 540) dragY = 540; if (dragY > 880) dragY = 880;
+        gTouchDragX.store(dragX);
+        gTouchDragY.store(dragY);
+    }
+    if (!gTouchActive.load()) {
+        gTouchPhase.store(0);
+        gTouchNextMs.store(0);
+        gTouchActive.store(true);
+    }
+    gExec.touchHeld = true;
+    gTouchDeadlineMs.store(now + 250);
+    // jump for ascend / stuck
+    bool inWater = false;
+    if (bs) { uintptr_t bb = 0; inWater = block_name_at(bs, fx, fy, fz, &bb) == "minecraft:water"; }
+    bool needJump = (tgt.y > fy && horiz < 1.8f) ||
+                    (now - gExec.lastProgressMs > 1200 && horiz > 0.8f);
+    if (needJump && now - gExec.lastJumpMs > 700) {
+        jump_pulse();
+        gExec.lastJumpMs = now;
+    }
+    if (inWater && now - gExec.lastJumpMs > 500) {
+        gJumpUntilMs.store(now + 320);
+        gJumpDownSent.store(false);
+        gJumpActive.store(true);
+        gExec.lastJumpMs = now;
+    }
+    if (now - gExec.lastProgressMs > 3500) {
+        gExec.stuckCount++;
+        if (gExec.stuckCount >= 2 && gHasGoal && gExec.repaths < 2) {
+            touch_release_now();
+            gExec.active = false;
+            gExec.repaths++;
+            start_pathfinding(gGoalSpec);
+            return;
+        }
+        if (gExec.stuckCount >= 3) {
+            touch_release_now();
+            gLookActive.store(false);
+            gExec.active = false;
+            gExec.status = "stuck_cancelled";
+            return;
+        }
+        gExec.lastProgressMs = now;
+        gExec.lastX = pos[0]; gExec.lastZ = pos[2];
+    }
+}
+
+static std::string jsonEscape(const std::string &s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else o += c;
+    }
+    return o;
+}
+
+static std::vector<std::string> splitWs(const std::string &s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == ' ' || c == '\t') { if (!cur.empty()) { out.push_back(cur); cur.clear(); } }
+        else cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+static bool parseCoord(const std::string &tok, int base, int &out) {
+    if (tok.empty()) return false;
+    if (tok[0] == '~') {
+        double d = 0;
+        if (tok.size() > 1) { try { d = std::stod(tok.substr(1)); } catch (...) { return false; } }
+        out = base + (int)floor(d);
+        return true;
+    }
+    try { out = std::stoi(tok); } catch (...) { return false; }
+    return true;
+}
+
+static void cmd_baritone(const std::string &raw) {
+    gSettings.ensureInit();
+    std::string s = raw;
+    // strip "baritone_cmd " handled by dispatcher; body may start with '#'
+    if (!s.empty() && s[0] == '#') s = s.substr(1);
+    auto tk = splitWs(s);
+    std::string reply;
+    auto fail = [&](const std::string &m) {
+        reply = "{\"ok\":false,\"error\":\"" + jsonEscape(m) + "\"}";
+    };
+    if (tk.empty()) { fail("empty command"); gReply = reply; return; }
+    const std::string &c = tk[0];
+    uintptr_t lp = gLocalPlayer.load();
+    float pos[3] = {0,0,0};
+    if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(pos, (void *)(lp + 0x56c), 12);
+    int fx = (int)floorf(pos[0]), fy = (int)floorf(pos[1]), fz = (int)floorf(pos[2]);
+    float pitch = 0, yaw = 0;
+    bool hasRot = read_rot(pitch, yaw);
+
+    if (c == "help" || c == "?") {
+        reply = "{\"ok\":true,\"output\":\"Baritone (Bedrock port) commands:\\n"
+            "#goto <x y z|x z|y|block>\\n#goal <x y z|x z|y|clear>\\n#path\\n"
+            "#cancel/#stop\\n#pause\\n#resume\\n#paused\\n#come\\n#thisway <dist>\\n"
+            "#axis\\n#surface\\n#invert\\n#set [name [value]|toggle name|reset [name]|modified|list]\\n"
+            "#wp save/list/goto/delete/info/clear\\n#proc\\n"
+            "(mine/farm/tunnel/build/explore/follow/sel/find/blacklist/elytra arrive in Milestone 3)\"}";
+    } else if (c == "set") {
+        if (tk.size() == 1 || (tk.size() >= 2 && tk[1] == "list")) {
+            std::string out;
+            char buf[256];
+            for (auto &e : gSettings.entries) {
+                snprintf(buf, sizeof(buf), "%s=%s\n", e.name.c_str(),
+                         baritone::SettingsRegistry::valStr(e).c_str());
+                out += buf;
+            }
+            reply = "{\"ok\":true,\"output\":\"" + jsonEscape(out) + "\"}";
+        } else if (tk[1] == "modified") {
+            std::string out;
+            char buf[256];
+            int n = 0;
+            for (auto &e : gSettings.entries) if (gSettings.isModified(e)) {
+                snprintf(buf, sizeof(buf), "%s=%s\n", e.name.c_str(),
+                         baritone::SettingsRegistry::valStr(e).c_str());
+                out += buf; n++;
+            }
+            if (out.empty()) out = "(no modified settings)";
+            reply = "{\"ok\":true,\"count\":" + std::to_string(n) + ",\"output\":\"" + jsonEscape(out) + "\"}";
+        } else if (tk[1] == "toggle" && tk.size() >= 3) {
+            if (gSettings.toggle(tk[2])) {
+                auto *e = gSettings.find(tk[2]);
+                reply = "{\"ok\":true,\"output\":\"" + e->name + "=" +
+                        baritone::SettingsRegistry::valStr(*e) + "\"}";
+            } else fail("cannot toggle " + tk[2]);
+        } else if (tk[1] == "reset") {
+            if (tk.size() >= 3 && tk[2] != "all") {
+                gSettings.resetOne(tk[2]);
+                reply = "{\"ok\":true,\"output\":\"reset " + tk[2] + "\"}";
+            } else {
+                // reset all values but keep file load semantics: rebuild defaults without file
+                gSettings.entries.clear();
+                gSettings.byLower.clear();
+                for (auto &d : baritone::settingDefs()) {
+                    baritone::SettingsRegistry::Entry e;
+                    e.name = d.name; e.kind = d.kind; e.defStr = d.def;
+                    e.value = baritone::SettingsRegistry::parseVal(d.kind, d.def);
+                    gSettings.byLower[baritone::SettingsRegistry::lower(d.name)] = gSettings.entries.size();
+                    gSettings.entries.push_back(std::move(e));
+                }
+                reply = "{\"ok\":true,\"output\":\"reset all settings\"}";
+            }
+        } else if (tk[1] == "save") {
+            gSettings.saveFile();
+            reply = "{\"ok\":true,\"output\":\"saved\"}";
+        } else if (tk[1] == "load") {
+            if (tk.size() >= 3) {
+                // load from alternate path: simple path override via loadFile copy
+                FILE *f = fopen(tk[2].c_str(), "r");
+                if (!f) { fail("cannot open " + tk[2]); }
+                else {
+                    char line[1024];
+                    while (fgets(line, sizeof(line), f)) {
+                        std::string ls(line);
+                        while (!ls.empty() && (ls.back() == '\n' || ls.back() == '\r')) ls.pop_back();
+                        size_t eq = ls.find('=');
+                        if (eq != std::string::npos) gSettings.set(ls.substr(0, eq), ls.substr(eq + 1));
+                    }
+                    fclose(f);
+                    reply = "{\"ok\":true,\"output\":\"loaded " + jsonEscape(tk[2]) + "\"}";
+                }
+            } else {
+                gSettings.loadFile();
+                reply = "{\"ok\":true,\"output\":\"loaded\"}";
+            }
+        } else if (tk.size() >= 3) {
+            if (gSettings.set(tk[1], tk[2])) {
+                auto *e = gSettings.find(tk[1]);
+                reply = "{\"ok\":true,\"output\":\"" + e->name + "=" +
+                        baritone::SettingsRegistry::valStr(*e) + "\"}";
+            } else fail("unknown setting " + tk[1]);
+        } else {
+            auto *e = gSettings.find(tk[1]);
+            if (!e) fail("unknown setting " + tk[1]);
+            else reply = "{\"ok\":true,\"output\":\"" + e->name + "=" +
+                         baritone::SettingsRegistry::valStr(*e) + "\"}";
+        }
+    } else if (c == "goal" || c == "goto") {
+        bool pathNow = (c == "goto");
+        GoalSpec spec;
+        bool ok = true;
+        std::string err;
+        if (tk.size() >= 2 && (tk[1] == "clear" || tk[1] == "reset" || tk[1] == "none")) {
+            gHasGoal = false;
+            gExec.active = false;
+            touch_release_now();
+            gLookActive.store(false);
+            gExec.status = "goal_cleared";
+            reply = "{\"ok\":true,\"output\":\"Goal cleared\"}";
+            gReply = reply; return;
+        }
+        if (tk.size() == 4) {
+            spec.type = 0;
+            ok = parseCoord(tk[1], fx, spec.x) && parseCoord(tk[2], fy, spec.y) &&
+                 parseCoord(tk[3], fz, spec.z);
+            err = "usage: goto <x> <y> <z>";
+        } else if (tk.size() == 3) {
+            spec.type = 1;
+            ok = parseCoord(tk[1], fx, spec.x) && parseCoord(tk[2], fz, spec.z);
+            spec.y = fy;
+            err = "usage: goto <x> <z>";
+        } else if (tk.size() == 2) {
+            int v;
+            if (parseCoord(tk[1], fy, v) && (tk[1].find_first_not_of("-0123456789~.") == std::string::npos)) {
+                spec.type = 2; spec.y = v; spec.x = fx; spec.z = fz;
+            } else {
+                // block name: live scan radius 24 for nearest match
+                std::string want = tk[1];
+                if (want.find("minecraft:") != 0) want = "minecraft:" + want;
+                uintptr_t bs = resolve_block_source();
+                if (!bs) { ok = false; err = "BlockSource unavailable"; }
+                else {
+                    float bestD = 1e18f; bool found = false;
+                    int bx = fx, by = fy, bz = fz;
+                    for (int x = fx - 24; x <= fx + 24 && !found; x++)
+                        for (int z = fz - 24; z <= fz + 24 && !found; z++)
+                            for (int y = fy - 12; y <= fy + 12 && !found; y++) {
+                                uintptr_t blk = 0;
+                                std::string nm = block_name_at(bs, x, y, z, &blk);
+                                if (nm == want) {
+                                    float d = (float)((x-fx)*(x-fx) + (y-fy)*(y-fy) + (z-fz)*(z-fz));
+                                    if (d < bestD) { bestD = d; bx = x; by = y; bz = z; found = true; }
+                                }
+                            }
+                    if (!found) { ok = false; err = "block not found nearby: " + tk[1]; }
+                    else { spec.type = 5; spec.x = bx; spec.y = by; spec.z = bz; }
+                }
+            }
+        } else {
+            ok = false; err = "usage: goto <x> <y> <z> | <x> <z> | <y> | <block>";
+        }
+        if (!ok) fail(err);
+        else {
+            spec.desc = "Goal{x=" + std::to_string(spec.x) + ",y=" + std::to_string(spec.y) +
+                        ",z=" + std::to_string(spec.z) + "}";
+            if (pathNow) {
+                start_pathfinding(spec);
+                reply = "{\"ok\":true,\"output\":\"Pathfinding to " + jsonEscape(spec.desc) + ", snapshot filling...\"}";
+            } else {
+                gGoalSpec = spec; gHasGoal = true;
+                reply = "{\"ok\":true,\"output\":\"Goal set to " + jsonEscape(spec.desc) + "\"}";
+            }
+        }
+    } else if (c == "path") {
+        if (!gHasGoal) fail("no goal set");
+        else {
+            start_pathfinding(gGoalSpec);
+            reply = "{\"ok\":true,\"output\":\"Pathfinding to " + jsonEscape(gGoalSpec.desc) + "\"}";
+        }
+    } else if (c == "cancel" || c == "stop" || c == "forcecancel") {
+        gCalcGen.fetch_add(1);
+        gExec.active = false;
+        gExec.paused = false;
+        gPendingPath = false;
+        touch_release_now();
+        gLookActive.store(false);
+        gExec.status = "cancelled";
+        reply = "{\"ok\":true,\"output\":\"ok canceled\"}";
+    } else if (c == "pause") {
+        gExec.paused = true;
+        touch_release_now();
+        reply = "{\"ok\":true,\"output\":\"Paused\"}";
+    } else if (c == "resume") {
+        gExec.paused = false;
+        reply = "{\"ok\":true,\"output\":\"Resumed\"}";
+    } else if (c == "paused") {
+        reply = std::string("{\"ok\":true,\"output\":\"Baritone is ") +
+                (gExec.paused ? "paused" : "not paused") + "\"}";
+    } else if (c == "come") {
+        if (!hasRot) fail("no rotation");
+        else {
+            double rad = yaw * 0.017453292519943295;
+            int tx = fx + (int)floor(sin(rad) * 100.0) * -1;
+            int tz = fz + (int)floor(-cos(rad) * 100.0) * -1;
+            // toward camera = opposite of forward (-sin, cos) * 100
+            tx = fx + (int)std::round(std::sin(rad) * 100.0);
+            tz = fz + (int)std::round(-std::cos(rad) * 100.0);
+            GoalSpec spec; spec.type = 1; spec.x = tx; spec.z = tz; spec.y = fy;
+            spec.desc = "ComeGoalXZ{x=" + std::to_string(tx) + ",z=" + std::to_string(tz) + "}";
+            start_pathfinding(spec);
+            reply = "{\"ok\":true,\"output\":\"Coming... " + jsonEscape(spec.desc) + "\"}";
+        }
+    } else if (c == "thisway" || c == "forward") {
+        int dist = 100;
+        if (tk.size() >= 2) { try { dist = std::stoi(tk[1]); } catch (...) { fail("bad distance"); gReply = reply; return; } }
+        if (!hasRot) fail("no rotation");
+        else {
+            double rad = yaw * 0.017453292519943295;
+            int tx = fx + (int)floor(-std::sin(rad) * dist);
+            int tz = fz + (int)floor(std::cos(rad) * dist);
+            GoalSpec spec; spec.type = 1; spec.x = tx; spec.z = tz; spec.y = fy;
+            spec.desc = "ThisWay{x=" + std::to_string(tx) + ",z=" + std::to_string(tz) + "}";
+            start_pathfinding(spec);
+            reply = "{\"ok\":true,\"output\":\"Heading this way...\"}";
+        }
+    } else if (c == "axis" || c == "highway") {
+        GoalSpec spec; spec.type = 6; spec.x = fx; spec.y = (int)gSettings.getLong("axisHeight", 120); spec.z = fz;
+        spec.desc = "GoalAxis";
+        start_pathfinding(spec);
+        reply = "{\"ok\":true,\"output\":\"Heading to the axes\"}";
+    } else if (c == "surface" || c == "top") {
+        uintptr_t bs = resolve_block_source();
+        int topY = fy;
+        if (bs) {
+            for (int y = 320; y >= -64; y--) {
+                uintptr_t blk = 0;
+                std::string nm = block_name_at(bs, fx, y, fz, &blk);
+                auto bi = baritone::classify(nm);
+                if ((bi.flags & baritone::BF_SOLID) && nm != "minecraft:bedrock") { topY = y + 1; break; }
+            }
+        }
+        GoalSpec spec; spec.type = 0; spec.x = fx; spec.y = topY; spec.z = fz;
+        spec.desc = "Surface{x=" + std::to_string(fx) + ",y=" + std::to_string(topY) + ",z=" + std::to_string(fz) + "}";
+        start_pathfinding(spec);
+        reply = "{\"ok\":true,\"output\":\"Going to surface y=" + std::to_string(topY) + "\"}";
+    } else if (c == "invert") {
+        if (!gHasGoal) fail("no goal to invert");
+        else {
+            GoalSpec spec = gGoalSpec;
+            spec.type = 7;
+            spec.desc = "Inverted(" + gGoalSpec.desc + ")";
+            start_pathfinding(spec);
+            reply = "{\"ok\":true,\"output\":\"Inverted goal, running away\"}";
+        }
+    } else if (c == "proc") {
+        char buf[768];
+        const char *st = gExec.status.c_str();
+        snprintf(buf, sizeof(buf),
+            "{\"ok\":true,\"output\":\"status=%s paused=%s active=%s calc=%s fill=%d/%d idx=%zu steps=%zu repaths=%d\",\"status\":\"%s\",\"paused\":%s,\"active\":%s,\"calc_running\":%s,\"fill_done\":%d,\"fill_total\":%d,\"idx\":%zu,\"steps\":%zu,\"goal\":\"%s\"}",
+            st, gExec.paused ? "true" : "false", gExec.active ? "true" : "false",
+            gCalcRunning.load() ? "true" : "false", gFill.done, gFill.total,
+            gExec.idx, gExec.steps.size(), gExec.repaths,
+            st, gExec.paused ? "true" : "false", gExec.active ? "true" : "false",
+            gCalcRunning.load() ? "true" : "false", gFill.done, gFill.total,
+            gExec.idx, gExec.steps.size(),
+            (jsonEscape(gHasGoal ? gGoalSpec.desc : std::string("none")) + std::string(" target=") +
+             jsonEscape(gExec.dbgTarget) + (gExec.dbgBreaking ? " breaking=" : " walking cell=") +
+             jsonEscape(gExec.dbgBreakName)).c_str());
+        reply = buf;
+    } else if (c == "wp" || c == "waypoint" || c == "waypoints") {
+        const char *wpath = "/data/user/0/org.levimc.launcher/files/baritone_waypoints.txt";
+        auto loadWps = [&]() {
+            std::vector<std::array<std::string, 5>> rows;
+            FILE *f = fopen(wpath, "r");
+            if (!f) return rows;
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                std::string ls(line);
+                while (!ls.empty() && (ls.back() == '\n' || ls.back() == '\r')) ls.pop_back();
+                std::array<std::string, 5> r;
+                size_t p1 = ls.find('\t');
+                if (p1 == std::string::npos) continue;
+                size_t p2 = ls.find('\t', p1 + 1), p3 = ls.find('\t', p2 + 1), p4 = ls.find('\t', p3 + 1);
+                if (p2 == std::string::npos || p3 == std::string::npos || p4 == std::string::npos) continue;
+                r[0] = ls.substr(0, p1); r[1] = ls.substr(p1 + 1, p2 - p1 - 1);
+                r[2] = ls.substr(p2 + 1, p3 - p2 - 1); r[3] = ls.substr(p3 + 1, p4 - p3 - 1);
+                r[4] = ls.substr(p4 + 1);
+                rows.push_back(r);
+            }
+            fclose(f);
+            return rows;
+        };
+        auto saveWps = [&](const std::vector<std::array<std::string, 5>> &rows) {
+            FILE *f = fopen(wpath, "w");
+            if (!f) return;
+            for (auto &r : rows) fprintf(f, "%s\t%s\t%s\t%s\t%s\n", r[0].c_str(), r[1].c_str(), r[2].c_str(), r[3].c_str(), r[4].c_str());
+            fclose(f);
+        };
+        std::string sub = tk.size() >= 2 ? tk[1] : "list";
+        auto rows = loadWps();
+        if (sub == "save" || sub == "s") {
+            std::string tag = tk.size() >= 3 ? tk[2] : "USER";
+            std::string nm = tk.size() >= 4 ? tk[3] : "waypoint";
+            if (tk.size() >= 5) {
+                // name may be [tag] [name] [pos]: simplified tag=name=arg3 if 4 args with coords
+            }
+            std::array<std::string, 5> r = {tag, nm, std::to_string(fx), std::to_string(fy), std::to_string(fz)};
+            rows.push_back(r);
+            saveWps(rows);
+            reply = "{\"ok\":true,\"output\":\"Saved waypoint " + jsonEscape(tag + "/" + nm) + "\"}";
+        } else if (sub == "list" || sub == "l" || tk.size() == 1) {
+            std::string out;
+            std::string tagf = tk.size() >= 3 ? tk[2] : "";
+            for (auto &r : rows) {
+                if (!tagf.empty() && r[0] != tagf) continue;
+                out += r[0] + "/" + r[1] + " @ " + r[2] + "," + r[3] + "," + r[4] + "\n";
+            }
+            if (out.empty()) out = "(no waypoints)";
+            reply = "{\"ok\":true,\"output\":\"" + jsonEscape(out) + "\"}";
+        } else if (sub == "goto" || sub == "g" || sub == "goal") {
+            std::string key = tk.size() >= 3 ? tk[2] : "";
+            bool found = false;
+            for (auto &r : rows) if (r[0] == key || r[1] == key) {
+                GoalSpec spec; spec.type = 0;
+                spec.x = std::stoi(r[2]); spec.y = std::stoi(r[3]); spec.z = std::stoi(r[4]);
+                spec.desc = "Waypoint " + r[0] + "/" + r[1];
+                start_pathfinding(spec);
+                found = true;
+                break;
+            }
+            reply = found ? "{\"ok\":true,\"output\":\"Going to waypoint\"}"
+                          : "{\"ok\":false,\"error\":\"waypoint not found\"}";
+        } else if (sub == "delete" || sub == "d" || sub == "remove") {
+            std::string key = tk.size() >= 3 ? tk[2] : "";
+            std::vector<std::array<std::string, 5>> kept;
+            int n = 0;
+            for (auto &r : rows) if (r[0] == key || r[1] == key) n++; else kept.push_back(r);
+            saveWps(kept);
+            reply = "{\"ok\":true,\"deleted\":" + std::to_string(n) + "}";
+        } else if (sub == "info" || sub == "show" || sub == "i") {
+            std::string key = tk.size() >= 3 ? tk[2] : "";
+            std::string out = "(none)";
+            for (auto &r : rows) if (r[0] == key || r[1] == key) out = r[0] + "/" + r[1] + " @ " + r[2] + "," + r[3] + "," + r[4];
+            reply = "{\"ok\":true,\"output\":\"" + jsonEscape(out) + "\"}";
+        } else if (sub == "clear" || sub == "c") {
+            std::string tagf = tk.size() >= 3 ? tk[2] : "";
+            std::vector<std::array<std::string, 5>> kept;
+            for (auto &r : rows) if (r[0] != tagf) kept.push_back(r);
+            saveWps(kept);
+            reply = "{\"ok\":true,\"output\":\"cleared tag " + jsonEscape(tagf) + "\"}";
+        } else {
+            fail("usage: wp save|list|goto|delete|info|clear");
+        }
+    } else {
+        reply = "{\"ok\":false,\"error\":\"unknown command #" + jsonEscape(c) +
+                " (implemented: goto goal path cancel stop pause resume paused come thisway axis surface invert set wp proc help)\"}";
+    }
+    gReply = reply;
 }
 
 static void cmd_lp_dump(const std::string &cmd) {
@@ -2376,6 +3293,11 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("lp_dump", 0) == 0) return cmd_lp_dump(cmd);
     if (cmd.rfind("input_probe", 0) == 0) return cmd_input_probe(cmd);
     if (cmd.rfind("lp_break ", 0) == 0) return cmd_lp_break(cmd);
+    if (cmd.rfind("baritone_cmd ", 0) == 0) {
+        try { cmd_baritone(cmd.substr(13)); }
+        catch (...) { gReply = "{\"ok\":false,\"error\":\"baritone_cmd exception\"}"; }
+        return;
+    }
     if (cmd.rfind("lp_rot", 0) == 0) return cmd_lp_rot();
     if (cmd.rfind("lp_look2 ", 0) == 0) return cmd_lp_look2(cmd);
     if (cmd.rfind("lp_move_touch", 0) == 0) return cmd_lp_move_touch(cmd);
@@ -2515,6 +3437,8 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     apply_move_tick();
     apply_look_tick();
     apply_touch_tick();
+    apply_jump_tick();
+    apply_path_tick();
     if (gOrigTick)
         ((void (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t,
                    uint64_t, uint64_t, uint64_t))gOrigTick)(a, b1, b2, b3, b4, b5, b6, b7);
