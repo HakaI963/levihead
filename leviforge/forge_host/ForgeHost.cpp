@@ -1980,6 +1980,7 @@ extern "C" void rot_write_handler() {
 static void native_move_off() {
     gNativeMove.store(false);
     gNativeJump.store(false);
+    gNativeJumpUntilMs.store(0);
     uintptr_t el = 0;
     if (ecs_elem(kMoveInputVt, 100, el) && in_maps(el, 100, "rw", nullptr)) {
         *(float *)(el + gNativeOffF.load()) = 0.0f;
@@ -2851,13 +2852,15 @@ static void apply_path_tick() {
             }
         }
         if (grounded) {
-            jump_pulse();
+            gNativeJumpUntilMs.store(now + 300);
+            gNativeJump.store(true);
             gExec.lastJumpMs = now;
         }
     }
-    if (inWater && now - gExec.lastJumpMs > 500) {
-        vel_pulse_y(0.35f, 320);
-        gExec.lastJumpMs = now;
+    if (inWater) {
+        // Swimming: HOLD jump continuously (never pulse in water).
+        gNativeJumpUntilMs.store(now + 100000ULL);
+        gNativeJump.store(true);
     }
     if (now - gExec.lastProgressMs > 1000 && bs) {
         // anti-wedge: break solids directly ahead at feet/head/above
@@ -4735,9 +4738,10 @@ static void *install_hooks(void *) {
     int h4 = hook((void *)(gBase + 0xaf66940), (void *)&OnLp4, &gOrigLp4, 200);
     int h5 = hook((void *)(gBase + 0xaf668a8), (void *)&OnLp5, &gOrigLp5, 200);
     int hrw = hook((void *)(gBase + 0xcdd4394), (void *)&rot_write_hook, &gOrigRotWrite, 200);
+    int hrw5 = hook((void *)(gBase + 0xccf86d8), (void *)&rot_write_hook5, &gOrigRotWrite5, 200);
     int hrw2 = hook((void *)(gBase + 0xcd16228), (void *)&rot_write_hook2, &gOrigRotWrite2, 200);
     int hrw3 = hook((void *)(gBase + 0xbd7b76c), (void *)&rot_write_hook3, &gOrigRotWrite3, 200);
-    int hrw4 = hook((void *)(gBase + 0x96b5d40), (void *)&rot_write_hook4, &gOrigRotWrite4, 200);
+    // 0x96b5d40 NOT hooked: live bisect proved it crashes the process on load.
     // RAM asset overlay: hook every imported AAsset* entry point (WTMB-proven
     // PLT stubs). Detours fall through untouched when no overlay matches.
     int r7 = hook((void *)(gBase + 0x13668ee0), (void *)&asset_open_detour,
