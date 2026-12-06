@@ -1144,7 +1144,18 @@ static void cmd_lp_state() {
 
 /* BlockSource resolution: LocalPlayer+0x660 first, then the verified
  * ClientInstance+0x1b8 -> LevelRenderer+0x3c0 -> ClientLevel+0x20c0 chain. */
+static std::atomic<uintptr_t> gNearBlockSource{0};
+static std::atomic<uintptr_t> gClientLevelCache{0};
+static std::atomic<uintptr_t> gLastGetBlockBs{0};
 static uintptr_t resolve_block_source() {
+    // 1) The BlockSource captured from the game's own live getBlock calls
+    //    near the player (empirically the one that serves loaded chunks).
+    uintptr_t near = gNearBlockSource.load();
+    if (near && in_maps(near, 8, "r", nullptr)) {
+        uintptr_t vp = *(uintptr_t *)near;
+        for (uintptr_t c : {0x13d6e860ULL, 0x13795f08ULL})
+            if (vp - gBase == c) return near;
+    }
     uintptr_t lp = gLocalPlayer.load();
     uintptr_t bs = (lp && in_maps(lp + 0x660, 8, "r", nullptr))
         ? *(uintptr_t *)(lp + 0x660) : 0;
@@ -5062,6 +5073,11 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     apply_touch_tick();
     apply_jump_tick();
     apply_path_tick();
+    {
+        uintptr_t lp0 = gLocalPlayer.load();
+        if (lp0 && in_maps(lp0 + 0x1f0, 8, "r", nullptr))
+            gClientLevelCache.store(*(uintptr_t *)(lp0 + 0x1f0));
+    }
     if (gBtActive) {
         bt().tick(make_player_state(), mono_ms(), true, false);
     }
@@ -5149,6 +5165,24 @@ static GoalSpec goalViewToSpec(const baritone::bt::GoalView &v) {
     spec.range = std::max(1, v.range);
     spec.desc = v.text;
     return spec;
+}
+
+
+/* ---- getBlock live call capture (empirical BlockSource discovery) ------
+ * Hooks BlockSource vtable slot 2 (0x10371e7c) and logs the first calls
+ * that return a NON-air block: the exact BlockSource* the game's physics
+ * uses, the BlockPos args and the returned Block* + legacy name. */
+static void *gOrigGetBlockLive = nullptr;
+static std::atomic<int> gGetBlockLogged{0};
+static void *OnGetBlockLive(void *bs, void *posPtr) {
+    void *ret = ((void *(*)(void *, void *))gOrigGetBlockLive)(bs, posPtr);
+    // Ultra-light capture (hot function): a few loads + atomics only.
+    uintptr_t b = (uintptr_t)bs & 0x00FFFFFFFFFFFFFFULL;
+    gLastGetBlockBs.store(b, std::memory_order_relaxed);
+    uintptr_t lvl = *(uintptr_t *)(b + 0x28);
+    uintptr_t cl = gClientLevelCache.load(std::memory_order_relaxed);
+    if (cl && lvl == cl) gNearBlockSource.store(b, std::memory_order_relaxed);
+    return ret;
 }
 
 static void bt_setup() {
@@ -5347,7 +5381,7 @@ static void bt_setup() {
 }
 
 static std::string bt_telemetry() {
-    char tb[384];
+    char tb[512];
     snprintf(tb, sizeof(tb),
              ",\"src2\":%s,\"src2_exec\":%s,\"exec_status\":\"%s\",\"calc_running\":%s,"
              "\"fill\":\"%d/%d\",\"tick_us_max\":%llu,\"hook_fps\":%llu",
@@ -5357,7 +5391,9 @@ static std::string bt_telemetry() {
              gCalcRunning.load() ? "true" : "false",
              gFill.done, gFill.total,
              (unsigned long long)gTickMaxUs.load(),
-             (unsigned long long)gHookFps.load());
+             (unsigned long long)gHookFps.load(),
+             (unsigned long long)gLastGetBlockBs.load(),
+             (unsigned long long)gNearBlockSource.load());
     return std::string(tb);
 }
 
@@ -5443,6 +5479,12 @@ static void *install_hooks(void *) {
                      r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13,
                      (unsigned long)gBase, FORGE_BUILD_ID); fclose(f); }
     bt_setup();
+    {
+        int rg = hook((void *)(gBase + 0x10371e7c), (void *)&OnGetBlockLive,
+                      &gOrigGetBlockLive, 200);
+        FILE *gf = fopen("/data/user/0/org.levimc.launcher/files/baritone-getblock.log", "a");
+        if (gf) { fprintf(gf, "hook getBlock r=%d\n", rg); fclose(gf); }
+    }
     return nullptr;
 }
 
