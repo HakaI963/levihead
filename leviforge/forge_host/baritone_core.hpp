@@ -274,7 +274,7 @@ struct CalcContext {
             BlockInfo above = at(x, y + 1, z);
             std::string an = snap->nameOf(above);
             if (isFluid(above) || an == "minecraft:lily_pad") return false;
-            return true;
+            return true; // can swim through;
         }
         if (isLava(b)) return false;
         if (n == "minecraft:big_dripleaf" || n == "minecraft:powder_snow" || inList(s.blocksToAvoid, n))
@@ -309,11 +309,10 @@ struct CalcContext {
             n == "minecraft:ender_chest")
             return true;
         if (isWater(b)) {
-            if (s.assumeWalkOnWater) return true;
-            BlockInfo above = at(x, y + 1, z);
-            std::string an = snap->nameOf(above);
-            if (isFluid(above) || an == "minecraft:lily_pad" || isCarpet(an)) return true;
-            return false;
+            // Swimmable: the host executor swims natively in water, so a
+            // submerged cell counts as standable for pathing purposes
+            // (Java Baritone restricts this; we allow swimming by design).
+            return true;
         }
         if (isLava(b)) return s.assumeWalkOnLava;
         if (isStairs(b)) return true;

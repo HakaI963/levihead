@@ -1891,9 +1891,9 @@ static std::atomic<bool> gJumpDownSent{false};
 /* Native ECS input injection (no touch): written every tick from OnTick. */
 static std::atomic<bool> gNativeMove{false};
 static std::atomic<unsigned> gNativeOffF{24}, gNativeOffS{20};
-static std::atomic<unsigned> gNativeOffJ{16};
+static std::atomic<unsigned> gNativeOffJ{0x10};
 static std::atomic<uint64_t> gNativeJumpUntilMs{0};
-static std::atomic<unsigned> gNativeJumpVal{1};
+static std::atomic<unsigned> gNativeJumpVal{0x80};
 static std::atomic<bool> gVelActive{false};
 static std::atomic<uint64_t> gVelUntilMs{0};
 static std::atomic<float> gVelX{0}, gVelY{0}, gVelZ{0};
@@ -1934,8 +1934,8 @@ static void apply_native_tick() {
             *(float *)(el + gNativeOffS.load()) = gNativeStrafe.load();
             unsigned char *fl = (unsigned char *)(el + gNativeOffJ.load());
             bool jb = gNativeJump.load() && mono_ms() < gNativeJumpUntilMs.load();
-            if (jb) *fl = (unsigned char)gNativeJumpVal.load();
-            else *fl &= (unsigned char)~0x01;
+            if (jb) *fl |= (unsigned char)gNativeJumpVal.load();
+            else *fl &= (unsigned char)~(0x80 | 0x01);
         }
     }
     if (gVelActive.load() && mono_ms() < gVelUntilMs.load()) {
@@ -1960,11 +1960,13 @@ __attribute__((visibility("hidden"))) void *gOrigRotWrite = nullptr;
 __attribute__((visibility("hidden"))) void *gOrigRotWrite2 = nullptr;
 __attribute__((visibility("hidden"))) void *gOrigRotWrite3 = nullptr;
 __attribute__((visibility("hidden"))) void *gOrigRotWrite4 = nullptr;
+__attribute__((visibility("hidden"))) void *gOrigRotWrite5 = nullptr;
 }
 extern "C" void rot_write_hook();
 extern "C" void rot_write_hook2();
 extern "C" void rot_write_hook3();
 extern "C" void rot_write_hook4();
+extern "C" void rot_write_hook5();
 extern "C" void rot_write_handler() {
     if (!gNativeLook.load()) return;
     uintptr_t el = 0;
