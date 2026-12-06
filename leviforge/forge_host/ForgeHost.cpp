@@ -25,6 +25,7 @@
 #include <thread>
 #include "baritone_core.hpp"
 #include "baritone_settings.hpp"
+#include "overlay_renderer.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2585,6 +2586,152 @@ static void process_tick() {
     }
 }
 
+
+/* ---- 3D path/goal overlay rendered at eglSwapBuffers --------------------
+ * The view-projection is built from state we own: player eye position
+ * (StateVector) + yaw/pitch (ActorRotation). GL entry points are resolved
+ * by the renderer module at init time with dlsym; all GLES2 state is
+ * saved/restored by overlay_renderer.hpp around the draw. */
+static void *gOrigSwap = nullptr;
+static baritone::render::OverlayRenderer gOverlay;
+static bool gOverlayInitTried = false;
+static std::mutex gOverlayMutex;
+static std::vector<baritone::render::Vec3> gOvPath;
+static bool gOvHasGoal = false;
+static baritone::render::BlockPos gOvGoal;
+static bool gOvHasTarget = false;
+static baritone::render::BlockPos gOvTarget;
+static bool gOvHasSel = false;
+static baritone::render::BlockPos gOvSel1, gOvSel2;
+
+static void overlay_publish() {
+    std::vector<baritone::render::Vec3> path;
+    for (auto &st : gExec.steps)
+        path.push_back(baritone::render::Vec3(st.pos.x + 0.5f, st.pos.y + 0.5f, st.pos.z + 0.5f));
+    bool hasGoal = gHasGoal;
+    baritone::render::BlockPos goal{gGoalSpec.x, gGoalSpec.y, gGoalSpec.z};
+    bool hasTarget = false;
+    baritone::render::BlockPos target;
+    if (gExec.active && gExec.idx < gExec.steps.size()) {
+        auto t = gExec.steps[gExec.idx].pos;
+        target = {t.x, t.y, t.z};
+        hasTarget = true;
+    }
+    bool hasSel = gSel.has1 && gSel.has2;
+    baritone::render::BlockPos s1{gSel.p1.x, gSel.p1.y, gSel.p1.z};
+    baritone::render::BlockPos s2{gSel.p2.x, gSel.p2.y, gSel.p2.z};
+    std::lock_guard<std::mutex> lk(gOverlayMutex);
+    gOvPath.swap(path);
+    gOvHasGoal = hasGoal; gOvGoal = goal;
+    gOvHasTarget = hasTarget; gOvTarget = target;
+    gOvHasSel = hasSel; gOvSel1 = s1; gOvSel2 = s2;
+}
+
+static void mat4Mul(const float *a, const float *b, float *out) {
+    // column-major a * b
+    float r[16];
+    for (int c = 0; c < 4; c++)
+        for (int rr = 0; rr < 4; rr++) {
+            float sum = 0;
+            for (int k = 0; k < 4; k++) sum += a[k * 4 + rr] * b[c * 4 + k];
+            r[c * 4 + rr] = sum;
+        }
+    for (int i = 0; i < 16; i++) out[i] = r[i];
+}
+
+static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitchDeg,
+                          float aspect, float *out) {
+    const float D2R = 0.017453292519943295f;
+    float yaw = yawDeg * D2R, pitch = pitchDeg * D2R;
+    float cp = cosf(pitch), sp = sinf(pitch);
+    float fx = -sinf(yaw) * cp, fy = -sp, fz = cosf(yaw) * cp;
+    // view = lookAt(eye, eye+f, up)
+    float zx = -fx, zy = -fy, zz = -fz; // camera looks down -z
+    float upx = 0, upy = 1, upz = 0;
+    // if forward nearly vertical, pick a different up
+    if (fabsf(fz * 0 + fy) > 0.99f) { upx = 0; upy = 0; upz = 1; }
+    float xx = upy * zz - upz * zy, xy = upz * zx - upx * zz, xz = upx * zy - upy * zx;
+    float xl = sqrtf(xx * xx + xy * xy + xz * xz);
+    if (xl < 1e-5f) xl = 1;
+    xx /= xl; xy /= xl; xz /= xl;
+    float yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    float view[16] = {
+        xx, yx, zx, 0,
+        xy, yy, zy, 0,
+        xz, yz, zz, 0,
+        -(xx * ex + xy * ey + xz * ez), -(yx * ex + yy * ey + yz * ez),
+        -(zx * ex + zy * ey + zz * ez), 1};
+    // perspective
+    float fovy = 70.0f * D2R, nearP = 0.05f, farP = 512.0f;
+    float f = 1.0f / tanf(fovy * 0.5f);
+    float proj[16] = {
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (farP + nearP) / (nearP - farP), -1,
+        0, 0, (2 * farP * nearP) / (nearP - farP), 0};
+    mat4Mul(proj, view, out);
+}
+
+static int OnSwapBuffers(void *dpy, void *surface) {
+    if (!gOverlayInitTried) {
+        gOverlayInitTried = true;
+        gOverlay.init();
+    }
+    if (gOverlayInitTried && gLocalPlayer.load()) {
+        uintptr_t el = 0;
+        float eye[3] = {0, 0, 0}, rot[2] = {0, 0};
+        bool havePos = ecs_elem(kStateVectorVt, 36, el) && in_maps(el, 36, "r", nullptr);
+        if (havePos) memcpy(eye, (void *)el, 12);
+        uintptr_t rl = 0;
+        bool haveRot = ecs_elem(kActorRotVt, 16, rl) && in_maps(rl, 16, "r", nullptr);
+        if (haveRot) { float v[4]; memcpy(v, (void *)rl, 16); rot[0] = v[1]; rot[1] = v[0]; }
+        if (havePos && haveRot) {
+            int vp[4] = {0, 0, 1920, 1080};
+            {
+                using GetIntFn = void (*)(unsigned, int *);
+                static GetIntFn getInt = nullptr;
+                if (!getInt) getInt = (GetIntFn)dlsym(RTLD_DEFAULT, "glGetIntegerv");
+                if (getInt) getInt(0x0BA2 /* GL_VIEWPORT */, vp);
+            }
+            float aspect = (vp[2] > 0 && vp[3] > 0) ? (float)vp[2] / (float)vp[3] : 16.0f / 9.0f;
+            float vpm[16];
+            buildViewProj(eye[0], eye[1], eye[2], rot[0], rot[1], aspect, vpm);
+            std::vector<baritone::render::Vec3> path;
+            bool hasGoal, hasTarget, hasSel;
+            baritone::render::BlockPos goal, target, s1, s2;
+            {
+                std::lock_guard<std::mutex> lk(gOverlayMutex);
+                path = gOvPath;
+                hasGoal = gOvHasGoal; goal = gOvGoal;
+                hasTarget = gOvHasTarget; target = gOvTarget;
+                hasSel = gOvHasSel; s1 = gOvSel1; s2 = gOvSel2;
+            }
+            baritone::render::OverlaySettings os;
+            os.renderPath = gSettings.getBool("renderPath", true);
+            os.renderGoal = gSettings.getBool("renderGoal", true);
+            os.renderSelectionBoxes = gSettings.getBool("renderSelectionBoxes", true);
+            baritone::render::RenderContext rc;
+            rc.viewportWidth = vp[2];
+            rc.viewportHeight = vp[3];
+            gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm,
+                            path,
+                            hasGoal ? std::optional<baritone::render::BlockPos>(goal) : std::nullopt,
+                            hasTarget ? std::optional<baritone::render::BlockPos>(target) : std::nullopt,
+                            std::nullopt,
+                            hasSel ? std::optional<baritone::render::BlockPos>(s1) : std::nullopt,
+                            os);
+            if (hasSel) {
+                gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm,
+                                {}, std::nullopt, std::nullopt, std::nullopt,
+                                std::optional<baritone::render::BlockPos>(s2), os);
+            }
+        }
+    }
+    if (gOrigSwap)
+        return ((int (*)(void *, void *))gOrigSwap)(dpy, surface);
+    return 1;
+}
+
 static void apply_path_tick() {
     fill_step();
     if (gFillDone && gPendingPath && !gCalcRunning.load()) {
@@ -4793,6 +4940,7 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     apply_touch_tick();
     apply_jump_tick();
     apply_path_tick();
+    overlay_publish();
     apply_native_tick();
     {
         struct timespec tt1{};
@@ -4859,6 +5007,10 @@ static void *install_hooks(void *) {
                   &gOrigCapGraphics, 200);
     int r6 = hook((void *)(gBase + FORGE_BLOCK_LOOKUP_RVA), (void *)&cap_blocklookup,
                   &gOrigCapLookup, 200);
+    {
+        void *swapFn = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
+        if (swapFn) hook(swapFn, (void *)&OnSwapBuffers, &gOrigSwap, 200);
+    }
     int h0 = hook((void *)(gBase + 0xaf68c88), (void *)&OnLp0, &gOrigLp0, 200);
     int h1 = hook((void *)(gBase + 0xaf67298), (void *)&OnLp1, &gOrigLp1, 200);
     int h2 = hook((void *)(gBase + 0xaf68020), (void *)&OnLp2, &gOrigLp2, 200);
