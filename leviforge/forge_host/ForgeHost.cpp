@@ -2699,6 +2699,20 @@ static int OnSwapBuffers(void *dpy, void *surface) {
         gOverlayInitTried = true;
         gOverlay.init();
     }
+    // Menu-safety: when nothing is active, do zero GL work so Bedrock's
+    // pause/inventory UI renderer can never be disturbed by the overlay.
+    {
+        bool anyActive;
+        {
+            std::lock_guard<std::mutex> lk(gOverlayMutex);
+            anyActive = !gOvPath.empty() || gOvHasGoal || gOvHasTarget || gOvHasSel;
+        }
+        if (!anyActive && !gProbeEnabled.load()) {
+            if (gOrigSwap)
+                return ((int (*)(void *, void *))gOrigSwap)(dpy, surface);
+            return 1;
+        }
+    }
     if (gOverlayInitTried && gLocalPlayer.load()) {
         uintptr_t el = 0;
         float eye[3] = {0, 0, 0}, rot[2] = {0, 0};
