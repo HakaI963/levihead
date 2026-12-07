@@ -288,6 +288,7 @@ class MineProcess final : public IProcess {
     BlockPos breakPending_{0, 0, 0};
     uint64_t breakPendingSinceMs_ = 0;
     bool breakPendingActive_ = false;
+    bool everScanned_ = false;
 
     bool targetMatch(const std::string &n) const {
         size_t start = 0;
@@ -332,6 +333,12 @@ class MineProcess final : public IProcess {
         return host::reachable(bestP.x, bestP.y, bestP.z, 4.5f);
     }
     void refresh(const ProcessContext &ctx) {
+        // Wait for the snapshot fill to land before the first scan:
+        // scanning a partial snapshot made fresh #mine commands chase
+        // far-corner cells / fall into the explore fallback and run
+        // AWAY from the nearest tree while the cache filled.
+        if (host::fill_active()) return;
+        everScanned_ = true;
         const RuntimeSettings &S = ctx.s();
         std::vector<std::string> names;
         size_t start = 0;
@@ -387,7 +394,7 @@ class MineProcess final : public IProcess {
         // Snapshot scan returns empty while a fill is in flight: keep
         // the previous target list (and its highlights) instead of
         // flickering everything off between blocks.
-        if (found.empty() && !locations_.empty()) return;
+        if (found.empty() && !locations_.empty() && host::fill_active()) return;
         locations_.clear();
         for (auto &sc : filtered) locations_.push_back(sc.pos);
         // Cache overlay highlights at refresh cadence (closest-first
@@ -574,9 +581,57 @@ public:
         long interval = S.mineGoalUpdateInterval * 33;  // host tick ~= 660 Hz vs Java 20 Hz
         if (interval != 0 && (tickCounter_++ % interval) == 0) refresh(ctx);
 
+        // Vein completion: a just-broken log promotes its whole trunk
+        // column (connected same-target cells, lowest first) to the
+        // front of the target list and clears their timed blacklists,
+        // so the ENTIRE tree is mined before walking elsewhere.
+        if (breakPendingActive_ &&
+            is_air_name(host::block_name(breakPending_.x, breakPending_.y, breakPending_.z))) {
+            breakPendingActive_ = false;
+            std::vector<BlockPos> vein;
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dz = -1; dz <= 1; dz++)
+                    for (int dy = -2; dy <= 7; dy++) {
+                        BlockPos c{breakPending_.x + dx, breakPending_.y + dy,
+                                   breakPending_.z + dz};
+                        if (c == breakPending_) continue;
+                        std::string cn = host::block_name(c.x, c.y, c.z);
+                        if (is_air_name(cn) || !targetMatch(cn)) continue;
+                        timedBlacklist_.erase(c);
+                        vein.push_back(c);
+                    }
+            std::stable_sort(vein.begin(), vein.end(),
+                [&](const BlockPos &a, const BlockPos &b) {
+                    if (a.y != b.y) return a.y < b.y;
+                    return hostDistSq(ctx.ps, a) < hostDistSq(ctx.ps, b);
+                });
+            locations_.erase(std::remove_if(locations_.begin(), locations_.end(),
+                [&](const BlockPos &p) {
+                    return std::find(vein.begin(), vein.end(), p) != vein.end();
+                }), locations_.end());
+            locations_.insert(locations_.begin(), vein.begin(), vein.end());
+        }
+
         // direct break (:223-249): onGround gate, nearest by distSqr,
         // aim-locked break via host (tool select + GameMode + guards).
         ctx.clear();
+        // Leaf obstruction divert: pending target is a leaf cell we
+        // chose over the log behind it - break the leaf first, never
+        // blacklist the log.
+        if (breakPendingActive_ && ctx.ps.onGround) {
+            std::string pn = host::block_name(breakPending_.x, breakPending_.y, breakPending_.z);
+            if (pn.find("leaves") != std::string::npos &&
+                host::reachable(breakPending_.x, breakPending_.y, breakPending_.z, 4.5f)) {
+                float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,
+                                   breakPending_.x + 0.5, ctx.ps.y, breakPending_.z + 0.5);
+                float pit = pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,
+                                     breakPending_.x + 0.5, breakPending_.y + 0.5,
+                                     breakPending_.z + 0.5);
+                host::set_look(yaw, pit);
+                host::break_block(breakPending_.x, breakPending_.y, breakPending_.z);
+                return PathingCommand(nullptr, PCType::REQUEST_PAUSE);
+            }
+        }
         if (ctx.ps.onGround && reachableTargetMine()) {
             BlockPos fp = ctx.ps.feet();
             bool found = false;
@@ -602,11 +657,18 @@ public:
                 if (breakPendingActive_ && breakPending_ == bestP &&
                     ctx.nowMs - breakPendingSinceMs_ > 1500 &&
                     !is_air_name(host::block_name(bestP.x, bestP.y, bestP.z))) {
-                    timedBlacklist_[bestP] = ctx.nowMs + 30000;
-                    locations_.erase(std::remove(locations_.begin(), locations_.end(), bestP),
-                                       locations_.end());
-                    breakPendingActive_ = false;
-                    host::log("[mine] break failed 1.5s: timed-blacklist cell");
+                    std::string aboveN = host::block_name(bestP.x, bestP.y + 1, bestP.z);
+                    if (aboveN.find("leaves") != std::string::npos) {
+                        breakPending_ = {bestP.x, bestP.y + 1, bestP.z};
+                        breakPendingSinceMs_ = ctx.nowMs;
+                        host::log("[mine] leaf obstructing log: breaking leaf first");
+                    } else {
+                        timedBlacklist_[bestP] = ctx.nowMs + 30000;
+                        locations_.erase(std::remove(locations_.begin(), locations_.end(), bestP),
+                                           locations_.end());
+                        breakPendingActive_ = false;
+                        host::log("[mine] break failed 1.5s: timed-blacklist cell");
+                    }
                 } else {
                     if (!breakPendingActive_ || breakPending_ != bestP) {
                         breakPending_ = bestP;
@@ -676,6 +738,8 @@ public:
             return PathingCommand(goals_.get(), S.legitMine
                 ? PCType::FORCE_REVALIDATE_GOAL_AND_PATH
                 : PCType::REVALIDATE_GOAL_AND_PATH);
+
+        if (!everScanned_) return {};  // first snapshot fill still in flight
 
         // branch mine / exploration fallback (:279-301)
         if (S.legitMine || S.exploreForBlocks) {

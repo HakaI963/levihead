@@ -305,6 +305,7 @@ struct Hooks {
     std::string (*live_block_name)(int x, int y, int z) = nullptr;
     // Snapshot-mirror name, "" when the cell is not in the snapshot.
     std::string (*snapshot_name)(int x, int y, int z) = nullptr;
+    bool (*fill_active)() = nullptr;
     bool (*chunk_loaded)(int x, int z) = nullptr;
     std::vector<EntityView> (*entities)() = nullptr;
     std::vector<std::string> (*scan_blocks)(const std::vector<std::string> &names,
@@ -351,6 +352,7 @@ inline std::string live_block_name(int x, int y, int z) {
 inline std::string snapshot_name(int x, int y, int z) {
     return hooks().snapshot_name ? hooks().snapshot_name(x, y, z) : std::string();
 }
+inline bool fill_active() { return hooks().fill_active ? hooks().fill_active() : false; }
 inline bool chunk_loaded(int x, int z) {
     return hooks().chunk_loaded ? hooks().chunk_loaded(x, z) : false;
 }

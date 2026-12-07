@@ -103,6 +103,19 @@ public:
         if (ctx.paused) { host::stop_move(); stepStartMs_ = 0; return status_; }
         if (steps_.empty()) { host::stop_move(); status_ = ExecStatus::DONE; return status_; }
         if (!startInit_) { start_ = ctx.ps.feet(); startInit_ = true; }
+        // Snap-forward on fresh paths: a path computed over the last
+        // seconds starts behind the live player; jump idx_ to the
+        // nearest upcoming node instead of walking backwards to it.
+        if (idx_ == 0 && !move_ && steps_.size() > 1) {
+            float bestD = ctx.ps.flatDist(steps_[0].pos.x, steps_[0].pos.z);
+            size_t bestI = 0;
+            size_t lim = steps_.size() < 16 ? steps_.size() : 16;
+            for (size_t i = 1; i < lim; i++) {
+                float d = ctx.ps.flatDist(steps_[i].pos.x, steps_[i].pos.z);
+                if (d < bestD) { bestD = d; bestI = i; }
+            }
+            if (bestI > 0 && bestD < 1.25f) idx_ = bestI;
+        }
         uint64_t now = ctx.nowMs;
 
         // Fatal timeouts mirror Settings.failureTimeoutMS / movementTimeoutTicks
@@ -283,13 +296,13 @@ private:
             if (!needs_break(host::block_name(p.x, p.y, p.z), S)) continue;
             if (in_list(S.blocksToDisallowBreaking, host::block_name(p.x, p.y, p.z))) continue;
             lastBreaks_.push_back(p);
-            host::stop_move();
             float yaw = yaw_to(mc.ps.x, mc.ps.y, mc.ps.z, p.x + 0.5, mc.ps.y, p.z + 0.5);
             float pit = pitch_to(mc.ps.x, mc.ps.y, mc.ps.z, p.x + 0.5, p.y + 0.5, p.z + 0.5);
             host::set_look(yaw, pit);
             uint64_t interval = (uint64_t)std::max(1L, S.blockBreakSpeed) * 50ULL;
             if (now - lastBreakMs_ >= interval) {
                 if (avoidBreakingAt(p.x, p.y, p.z, S)) continue;
+                host::stop_move();
                 bool okB = host::break_block(p.x, p.y, p.z);
                 lastBreakMs_ = now;
                 if (!okB && is_air_name(host::live_block_name(p.x, p.y, p.z))) {

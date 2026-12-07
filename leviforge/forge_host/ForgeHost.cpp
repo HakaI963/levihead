@@ -1730,9 +1730,28 @@ static void snap_set_cell(int x, int y, int z, const std::string &nm) {
 static std::unordered_map<uintptr_t, std::pair<baritone::BlockInfo, std::string>> gBlockPtrCache;
 static uint64_t gFillStartMs = 0;
 static uint64_t gFillMs = 0;
+static std::vector<std::pair<int, int>> gFillCols;
+static int gFillColY0 = 0, gFillColY1 = 0;
 static void fill_start(int x0,int x1,int y0,int y1,int z0,int z1) {
     { struct timespec ts{}; clock_gettime(CLOCK_MONOTONIC, &ts);
       gFillStartMs = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+    {   // Ring-major column order (concentric around box center) so the
+        // inner chunks around the player land first and nearest-target
+        // scans are correct within ~300 ms instead of after a full
+        // linear sweep (was: far chunks first + scan starvation).
+        int ccx = (x0 + x1) / 2, ccz = (z0 + z1) / 2;
+        gFillCols.clear();
+        for (int gx2 = x0; gx2 <= x1; gx2++)
+            for (int gz2 = z0; gz2 <= z1; gz2++)
+                gFillCols.push_back({gx2, gz2});
+        std::stable_sort(gFillCols.begin(), gFillCols.end(),
+            [&](const std::pair<int, int> &a, const std::pair<int, int> &b) {
+                int ra = std::max(std::abs(a.first - ccx), std::abs(a.second - ccz));
+                int rb = std::max(std::abs(b.first - ccx), std::abs(b.second - ccz));
+                return ra < rb;
+            });
+        gFillColY0 = y0; gFillColY1 = y1;
+    }
     gFill = FillState();
     gFill.active = true;
     gFill.x0 = x0; gFill.x1 = x1; gFill.y0 = y0; gFill.y1 = y1; gFill.z0 = z0; gFill.z1 = z1;
@@ -1768,7 +1787,7 @@ static void fill_step() {
     uintptr_t bs = resolve_block_source();
     if (!bs) return;
     std::lock_guard<std::mutex> lk(gSnapMutex);
-    int budget = 6000;
+    int budget = 2500;
     struct timespec fts{};
     clock_gettime(CLOCK_MONOTONIC, &fts);
     uint64_t fillT0 = (uint64_t)fts.tv_sec * 1000 + fts.tv_nsec / 1000000;
@@ -1780,9 +1799,15 @@ static void fill_step() {
         if ((++iter & 127) == 0) {
             struct timespec ts2{};
             clock_gettime(CLOCK_MONOTONIC, &ts2);
-            if ((uint64_t)ts2.tv_sec * 1000 + ts2.tv_nsec / 1000000 - fillT0 >= 2) break;
+            if ((uint64_t)ts2.tv_sec * 1000 + ts2.tv_nsec / 1000000 - fillT0 >= 1) break;
         }
-        int x = gFill.cx, y = gFill.cy, z = gFill.cz;
+        int yCount = (gFillColY1 - gFillColY0 + 1);
+        int colIdx = yCount > 0 ? (int)(gFill.done / (uint64_t)yCount) : 0;
+        int yOff = yCount > 0 ? (int)(gFill.done % (uint64_t)yCount) : 0;
+        if (colIdx >= (int)gFillCols.size()) break;
+        int x = gFillCols[(size_t)colIdx].first;
+        int z = gFillCols[(size_t)colIdx].second;
+        int y = gFillColY0 + yOff;
         uintptr_t blk = 0;
         struct { int x, y, z; } pos = {x, y, z};
         void *bp = ((void *(*)(void *, void *))fn)((void *)bs, &pos);
@@ -1822,10 +1847,6 @@ static void fill_step() {
             }
         }
         gFill.done++;
-        gFill.cx++;
-        if (gFill.cx > gFill.x1) { gFill.cx = gFill.x0; gFill.cy++; }
-        if (gFill.cy > gFill.y1) { gFill.cy = gFill.y0; gFill.cz++; }
-        if (gFill.cz > gFill.z1) { gFill.cz = gFill.z0; }
     }
     if (gFill.done >= gFill.total) {
         gFill.active = false; gFillDone = true;
@@ -3033,6 +3054,30 @@ static void mat4Mul(const float *a, const float *b, float *out) {
 
 static std::atomic<uintptr_t> gProjOffset{0xf74};
 
+static std::atomic<uintptr_t> gLrpCache{0};
+// Cached LevelRendererPlayer resolution: the full CI chain intermittently
+// fails mid-frame (chat screen vt swaps), toggling the overlay between the
+// exact engine view and the eye-synthesized fallback (visible swing/jitter
+// in 3rd person). Cache the last validated LRP and reuse it.
+static uintptr_t resolveLRP() {
+    uintptr_t c = gLrpCache.load(std::memory_order_relaxed);
+    if (c && in_maps(c, 8, "r", nullptr) && *(uintptr_t *)c == gBase + 0x13a56340)
+        return c;
+    uintptr_t model = 0, hud = 0;
+    uintptr_t ci = resolve_client_instance(&model, &hud);
+    uintptr_t lr = 0, lrp = 0;
+    if (ci && in_maps(ci + 0x1b8, 8, "r", nullptr)) lr = *(uintptr_t *)(ci + 0x1b8);
+    if (lr && in_maps(lr, 8, "r", nullptr) &&
+        *(uintptr_t *)lr == gBase + 0x13a55af0 &&
+        in_maps(lr + 0x430, 8, "r", nullptr))
+        lrp = *(uintptr_t *)(lr + 0x430);
+    if (lrp && in_maps(lrp, 8, "r", nullptr) && *(uintptr_t *)lrp == gBase + 0x13a56340)
+        gLrpCache.store(lrp, std::memory_order_relaxed);
+    else
+        lrp = 0;
+    return lrp;
+}
+
 static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitchDeg,
                           float aspect, float *out) {
     const float D2R = 0.017453292519943295f;
@@ -3064,14 +3109,7 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
     {
         uintptr_t off = gProjOffset.load(std::memory_order_relaxed);
         if (off) {
-            uintptr_t model = 0, hud = 0;
-            uintptr_t ci = resolve_client_instance(&model, &hud);
-            uintptr_t lr = 0, lrp = 0;
-            if (ci && in_maps(ci + 0x1b8, 8, "r", nullptr)) lr = *(uintptr_t *)(ci + 0x1b8);
-            if (lr && in_maps(lr, 8, "r", nullptr) &&
-                *(uintptr_t *)lr == gBase + 0x13a55af0 &&
-                in_maps(lr + 0x430, 8, "r", nullptr))
-                lrp = *(uintptr_t *)(lr + 0x430);
+            uintptr_t lrp = resolveLRP();
             if (lrp && in_maps(lrp, 8, "r", nullptr) &&
                 *(uintptr_t *)lrp == gBase + 0x13a56340 &&
                 in_maps(lrp + off, 64, "r", nullptr)) {
@@ -3101,14 +3139,7 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
     // inv*camw == I and goal-box projection matches head-lookAt exactly.
     // Falls back to the hand-built lookAt view above on any check failure.
     {
-        uintptr_t model2 = 0, hud2 = 0;
-        uintptr_t ci2 = resolve_client_instance(&model2, &hud2);
-        uintptr_t lr2 = 0, lrp2 = 0;
-        if (ci2 && in_maps(ci2 + 0x1b8, 8, "r", nullptr)) lr2 = *(uintptr_t *)(ci2 + 0x1b8);
-        if (lr2 && in_maps(lr2, 8, "r", nullptr) &&
-            *(uintptr_t *)lr2 == gBase + 0x13a55af0 &&
-            in_maps(lr2 + 0x430, 8, "r", nullptr))
-            lrp2 = *(uintptr_t *)(lr2 + 0x430);
+        uintptr_t lrp2 = resolveLRP();
         if (lrp2 && in_maps(lrp2, 8, "r", nullptr) &&
             *(uintptr_t *)lrp2 == gBase + 0x13a56340 &&
             in_maps(lrp2 + 0x7d8, 64, "r", nullptr)) {
@@ -3978,14 +4009,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             int vw = surfW, vh = surfH;
             int vox = 0, voy = 0;
             float projAsp = 0.f;
-            uintptr_t model3 = 0, hud3 = 0;
-            uintptr_t ci3 = resolve_client_instance(&model3, &hud3);
-            uintptr_t lr3 = 0, lrp3 = 0;
-            if (ci3 && in_maps(ci3 + 0x1b8, 8, "r", nullptr)) lr3 = *(uintptr_t *)(ci3 + 0x1b8);
-            if (lr3 && in_maps(lr3, 8, "r", nullptr) &&
-                *(uintptr_t *)lr3 == gBase + 0x13a55af0 &&
-                in_maps(lr3 + 0x430, 8, "r", nullptr))
-                lrp3 = *(uintptr_t *)(lr3 + 0x430);
+            uintptr_t lrp3 = resolveLRP();
             if (lrp3 && in_maps(lrp3, 8, "r", nullptr) &&
                 *(uintptr_t *)lrp3 == gBase + 0x13a56340 &&
                 in_maps(lrp3 + 0xf74, 64, "r", nullptr)) {
@@ -4016,18 +4040,24 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                     prm[0], prm[5], prm[10], prm[11], prm[14], prm[15]);
                 bt_exc_log("ovdiag", lb);
             }
-            if (projAsp > 0.5f && projAsp < 4.0f) {
-                // Fit a proj-aspect rect into the surface (centered).
-                // Surface-aspect == proj-aspect (harness, normal phones)
-                // leaves the rect full-surface; pillarboxed blit dst
-                // rects (notched/wide phones) get matched exactly.
-                float surfAsp = (vh > 0) ? (float)vw / (float)vh : 0.f;
-                if (surfAsp > projAsp) {
-                    int pw = (int)lrintf((float)vh * projAsp);
-                    if (pw > 0 && pw <= vw) { vox = (vw - pw) / 2; vw = pw; }
-                } else if (surfAsp > 0.f && surfAsp < projAsp) {
-                    int ph = (int)lrintf((float)vw / projAsp);
-                    if (ph > 0 && ph <= vh) { voy = (vh - ph) / 2; vh = ph; }
+            // Bedrock renders the world FULL-SCREEN to the swapchain
+            // (no pillarbox). If its own pre-hook viewport already
+            // covers the surface, keep it verbatim. If it is an
+            // origin-anchored sub-rect (GUI-scale rect left by the HUD
+            // pass), the blit dst is the full surface - draw there.
+            // Otherwise keep Bedrock's rect exactly (engine dst rect).
+            if (vpSaved[2] > 0 && vpSaved[3] > 0) {
+                bool coversFull = (vpSaved[0] <= 0 && vpSaved[1] <= 0 &&
+                                   vpSaved[2] >= vw * 98 / 100 &&
+                                   vpSaved[3] >= vh * 98 / 100);
+                if (coversFull) {
+                    vox = vpSaved[0]; voy = vpSaved[1];
+                    vw = vpSaved[2]; vh = vpSaved[3];
+                } else if (vpSaved[0] == 0 && vpSaved[1] == 0) {
+                    vox = 0; voy = 0; vw = surfW; vh = surfH;
+                } else {
+                    vox = vpSaved[0]; voy = vpSaved[1];
+                    vw = vpSaved[2]; vh = vpSaved[3];
                 }
             }
             if (setVp) setVp(vox, voy, vw, vh);
@@ -4164,7 +4194,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 bt_exc_log("popupdraw", "exec chatOpen=" + std::to_string((int)chatOpen) +
                                        " sugg=" + std::to_string(sugg.size()));
             std::vector<baritone::render::LineVertex> bgv, fgv;
-            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, 0.88f, 0.82f, -0.16f, true);
+            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, 0.88f, 0.82f, -0.05f, true);
             {
                 static uint64_t dbgN3 = 0;
                 if ((++dbgN3 % 5) == 0) {
@@ -4238,7 +4268,8 @@ static int OnSwapBuffers(void *dpy, void *surface) {
 static void apply_path_tick() {
     static int gNoPathStreak = 0;
     static std::string gNoPathDesc;
-    fill_step();
+    { static uint64_t lastFillMs = 0; uint64_t nf = mono_ms();
+      if (nf - lastFillMs >= 10) { lastFillMs = nf; fill_step(); } }
     if (gFillDone && gPendingPath && !gCalcRunning.load()) {
         gPendingPath = false;
         start_calc();
@@ -7030,6 +7061,7 @@ static void bt_setup() {
         if (it == gCoordMap.end()) return std::string();
         return gSnap.nameOf(it->second);
     };
+    h.fill_active = []() { return gFill.active; };
     h.chunk_loaded = [](int, int) { return true; };
     h.entities = []() {
         std::vector<EntityView> out;
@@ -7238,9 +7270,20 @@ static void bt_setup() {
         GoalSpec spec = goalViewToSpec(v);
         // Processes re-assert their goal every tick: do not restart the
         // fill/calc/executor when the same goal is already being worked on.
+        // Path splicing: when the current path is nearly exhausted
+        // (<=10 steps left), allow a fresh calc NOW (runs on the worker
+        // thread) so the new path is ready before the executor runs
+        // out; setPath snap-forwards to the live position on arrival.
+        bool spliceSoon = false;
+        if (gBtPtr && gBtPtr->executing()) {
+            size_t rem = gExec.steps.size() > gBtPtr->executor().position()
+                             ? gExec.steps.size() - gBtPtr->executor().position()
+                             : 0;
+            spliceSoon = rem <= 10;
+        }
         if (gHasGoal && spec.desc == gGoalSpec.desc &&
             (gFill.active || gPendingPath || gCalcRunning.load() || gExec.active ||
-             (gBtPtr && gBtPtr->executing())))
+             ((gBtPtr && gBtPtr->executing()) && !spliceSoon)))
             return;
         // While a fill/calc is in flight, keep the pending spec: issuing a
         // new start_pathfinding now would clear the snapshot mid-fill and
@@ -7254,7 +7297,7 @@ static void bt_setup() {
         static uint64_t lastPathfindMs = 0;
         static std::string lastPathfindDesc;
         uint64_t nowP = mono_ms();
-        if (spec.desc == lastPathfindDesc && nowP - lastPathfindMs < 1500)
+        if (spec.desc == lastPathfindDesc && nowP - lastPathfindMs < 1500 && !spliceSoon)
             return;
         lastPathfindDesc = spec.desc;
         lastPathfindMs = nowP;
