@@ -282,6 +282,12 @@ class MineProcess final : public IProcess {
     uint64_t noProgSinceMs_ = 0;
     BlockPos noProgPos_{0, 0, 0};
     int noProgAirCount_ = -1;
+    // 30 s timed blacklist for cells that fail to break (one bad cell
+    // must never freeze mining of the whole vein).
+    std::map<BlockPos, uint64_t, BlockPosLess> timedBlacklist_;
+    BlockPos breakPending_{0, 0, 0};
+    uint64_t breakPendingSinceMs_ = 0;
+    bool breakPendingActive_ = false;
 
     bool targetMatch(const std::string &n) const {
         size_t start = 0;
@@ -344,6 +350,10 @@ class MineProcess final : public IProcess {
                               (int)std::min(256L, S.farmMaxScanSize)));
         std::unordered_set<int64_t> black;
         for (auto p : blacklist_) black.insert(snapKey(p.x, p.y, p.z));
+        for (auto it = timedBlacklist_.begin(); it != timedBlacklist_.end();) {
+            if (ctx.nowMs >= it->second) it = timedBlacklist_.erase(it);
+            else { black.insert(snapKey(it->first.x, it->first.y, it->first.z)); ++it; }
+        }
         std::vector<Scanned> filtered;
         for (auto &sc : found) {
             if (!sc.valid || !targetMatch(sc.name)) continue;
@@ -374,6 +384,10 @@ class MineProcess final : public IProcess {
         });
         if ((int)filtered.size() > S.mineMaxOreLocationsCount)
             filtered.resize(S.mineMaxOreLocationsCount);
+        // Snapshot scan returns empty while a fill is in flight: keep
+        // the previous target list (and its highlights) instead of
+        // flickering everything off between blocks.
+        if (found.empty() && !locations_.empty()) return;
         locations_.clear();
         for (auto &sc : filtered) locations_.push_back(sc.pos);
         // Cache overlay highlights at refresh cadence (closest-first
@@ -419,6 +433,7 @@ public:
     }
     void onLostControl() override {
         targets_.clear(); locations_.clear(); highlighted_.clear();
+        timedBlacklist_.clear(); breakPendingActive_ = false;
         blacklist_.clear(); dropped_.clear(); hasDirectBreak_ = false;
         loiter_.clear(); goals_.reset(); originSet_ = false;
     }
@@ -582,12 +597,37 @@ public:
                 if (d < best) { best = d; bestP = p; found = true; }
             }
             if (found && !avoidBreakingAt(bestP.x, bestP.y, bestP.z, S)) {
-                lastDirectBreak_ = bestP; hasDirectBreak_ = true;
-                float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, ctx.ps.y, bestP.z + 0.5);
-                float pit = pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, bestP.y + 0.5, bestP.z + 0.5);
-                host::set_look(yaw, pit);
-                host::break_block(bestP.x, bestP.y, bestP.z);
-                return PathingCommand(nullptr, PCType::REQUEST_PAUSE);
+                // 1.5 s break-failure: timed-blacklist this cell (30 s)
+                // and advance to the next closest target immediately.
+                if (breakPendingActive_ && breakPending_ == bestP &&
+                    ctx.nowMs - breakPendingSinceMs_ > 1500 &&
+                    !is_air_name(host::block_name(bestP.x, bestP.y, bestP.z))) {
+                    timedBlacklist_[bestP] = ctx.nowMs + 30000;
+                    locations_.erase(std::remove(locations_.begin(), locations_.end(), bestP),
+                                       locations_.end());
+                    breakPendingActive_ = false;
+                    host::log("[mine] break failed 1.5s: timed-blacklist cell");
+                } else {
+                    if (!breakPendingActive_ || breakPending_ != bestP) {
+                        breakPending_ = bestP;
+                        breakPendingSinceMs_ = ctx.nowMs;
+                        breakPendingActive_ = true;
+                    }
+                    lastDirectBreak_ = bestP; hasDirectBreak_ = true;
+                    float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, ctx.ps.y, bestP.z + 0.5);
+                    float pit = pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, bestP.y + 0.5, bestP.z + 0.5);
+                    host::set_look(yaw, pit);
+                    {
+                        bool okB = host::break_block(bestP.x, bestP.y, bestP.z);
+                        if (!okB) {
+                            char lb[192];
+                            snprintf(lb, sizeof(lb), "directbreak fail %d %d %d",
+                                     bestP.x, bestP.y, bestP.z);
+                            host::log(lb);
+                        }
+                    }
+                    return PathingCommand(nullptr, PCType::REQUEST_PAUSE);
+                }
             }
         }
 

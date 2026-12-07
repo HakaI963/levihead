@@ -118,7 +118,10 @@ public:
             ec.ps = ps;
             ec.nowMs = nowMs;
             ec.safeToInterrupt = safeToInterrupt;
-            ec.paused = processes_.paused();
+            // REQUEST_PAUSE (direct-break mining): hold the executor
+            // paused so its stall/failure timeouts do not fire while
+            // the process is actively breaking blocks standing still.
+            ec.paused = processes_.paused() || cmd.type == PCType::REQUEST_PAUSE;
             ExecStatus st = executor_.tick(ec);
             lastExecStatus_ = st;
             if (st != ExecStatus::RUNNING) execActive_ = false;

@@ -1681,7 +1681,8 @@ static bool gBtActive = false;
 static baritone::bt::PlayerState make_player_state();
 static void bt_exc_log(const char *where, const std::string &what) {
     FILE *f = fopen("/data/user/0/org.levimc.launcher/files/baritone-src2.log", "a");
-    if (f) { fprintf(f, "[exc] %s: %s\n", where, what.c_str()); fclose(f); }
+    if (f) { fprintf(f, "[exc] %s: %s t=%llu\n", where, what.c_str(),
+                     (unsigned long long)mono_ms()); fclose(f); }
 }
 
 static baritone::bt::BaritoneController &bt() {
@@ -1705,6 +1706,26 @@ struct FillState {
 };
 static FillState gFill;
 static bool gFillDone = false;
+static std::atomic<bool> gCalcFailedOnce{false};
+static int gFillBX0 = 0, gFillBX1 = 0, gFillBY0 = 0, gFillBY1 = 0, gFillBZ0 = 0, gFillBZ1 = 0;
+static bool gFillBValid = false;
+// Persistent-cache single-cell mutation: update ONE snapshot cell after a
+// verified break/place (0.001 ms) instead of refilling the whole box.
+static void snap_set_cell(int x, int y, int z, const std::string &nm) {
+    if (nm.empty()) return;
+    std::lock_guard<std::mutex> lk(gSnapMutex);
+    baritone::BlockInfo bi = baritone::classify(nm);
+    auto it = gSnapNameIds.find(nm);
+    int id;
+    if (it == gSnapNameIds.end()) {
+        id = (int)gSnap.names.size();
+        gSnapNameIds.emplace(nm, id);
+        gSnap.names.push_back(nm);
+    } else id = it->second;
+    bi.nameId = id;
+    gSnap.cells[baritone::snapKey(x, y, z)] = bi;
+    gCoordMap[{x, y, z}] = bi;
+}
 
 static std::unordered_map<uintptr_t, std::pair<baritone::BlockInfo, std::string>> gBlockPtrCache;
 static uint64_t gFillStartMs = 0;
@@ -1719,13 +1740,26 @@ static void fill_start(int x0,int x1,int y0,int y1,int z0,int z1) {
     gFill.total = (x1-x0+1) * (y1-y0+1) * (z1-z0+1);
     gFill.done = 0;
     gFillDone = false;
-    {
-        auto fresh = std::make_shared<baritone::Snapshot>();
-        fresh->minY = -64; fresh->maxY = 320;
+    if (!gFillBValid) {
+        gFillBX0 = x0; gFillBX1 = x1; gFillBY0 = y0; gFillBY1 = y1; gFillBZ0 = z0; gFillBZ1 = z1;
+        gFillBValid = true;
+    } else {
+        gFillBX0 = std::min(gFillBX0, x0); gFillBX1 = std::max(gFillBX1, x1);
+        gFillBY0 = std::min(gFillBY0, y0); gFillBY1 = std::max(gFillBY1, y1);
+        gFillBZ0 = std::min(gFillBZ0, z0); gFillBZ1 = std::max(gFillBZ1, z1);
+    }
+    {   // Persistent incremental cache: never clear on refill; prune far
+        // cells only when the cache grows past ~600k entries.
         std::lock_guard<std::mutex> lk(gSnapMutex);
-        gSnapPtr = fresh;
-        gCoordMap.clear();
-        gSnapNameIds.clear();
+        if (gCoordMap.size() > 600000) {
+            for (auto it = gCoordMap.begin(); it != gCoordMap.end();) {
+                auto &k = it->first;
+                if (std::abs(k.x - x0) > 96 || std::abs(k.x - x1) > 96 ||
+                    std::abs(k.z - z0) > 96 || std::abs(k.z - z1) > 96)
+                    it = gCoordMap.erase(it);
+                else ++it;
+            }
+        }
     }
 }
 
@@ -1977,8 +2011,20 @@ static void start_pathfinding(const GoalSpec &spec) {
     int x0 = std::min(sx, gx) - 28, x1 = std::max(sx, gx) + 28;
     int z0 = std::min(sz, gz) - 28, z1 = std::max(sz, gz) + 28;
     int y0 = std::min(sy, gy) - 10, y1 = std::max(sy, gy) + 12;
-    fill_start(x0, x1, y0, y1, z0, z1);
-    gExec.status = "filling";
+    {   // Persistent cache: skip the refill entirely when the needed box
+        // is already covered (the 2-4 s "thinking" freezes came from
+        // unconditional 100k-cell refills on every repath).
+        bool covered = gFillBValid && gFillDone && !gFill.active &&
+            x0 >= gFillBX0 && x1 <= gFillBX1 && y0 >= gFillBY0 && y1 <= gFillBY1 &&
+            z0 >= gFillBZ0 && z1 <= gFillBZ1;
+        if (covered) {
+            static uint64_t skipN = 0;
+            if ((++skipN % 20) == 0) bt_exc_log("fill", "skip refill (covered box)");
+        } else {
+            fill_start(x0, x1, y0, y1, z0, z1);
+        }
+        gExec.status = covered ? "calculating" : "filling";
+    }
     gExec.active = false;
 }
 
@@ -2259,6 +2305,22 @@ static bool break_block_at(int x, int y, int z, int face) {
     }
     if (fn3 && in_maps(fn3, 4, "x", "mc"))
         ((void (*)(void *, void *, unsigned char))fn3)((void *)gm, &pos, f);
+    {   // Single-cell cache mutation on verified break (no refill).
+        uintptr_t bs3 = resolve_block_source();
+        if (bs3) {
+            uintptr_t bb3 = 0;
+            std::string now = block_name_at(bs3, x, y, z, &bb3);
+            if (now == "minecraft:air" || now == "minecraft:cave_air" ||
+                now == "minecraft:void_air")
+                snap_set_cell(x, y, z, "minecraft:air");
+            else {
+                char lb[256];
+                snprintf(lb, sizeof(lb), "break_noeffect %s at %d %d %d face %d",
+                         now.c_str(), x, y, z, face);
+                bt_exc_log("break", lb);
+            }
+        }
+    }
     return true;
 }
 
@@ -3174,9 +3236,75 @@ static void pushReplyLine(const std::string &line) {
  * owner object (ChatLoggingEventListener) could not be resolved reliably
  * in-harness (loopback/IME paths wedge), so the reliable overlay HUD is
  * the shipping path; lines also go to the mod log. */
+static std::mutex gChatOutMutex;
+static std::vector<std::pair<std::string, int>> gChatOutQueue;
+// Vanilla chat output via GuiData::displayClientMessage (0x99b5ce0):
+// appends to GuiData's real chat vector (+0x168, cap 100) with OreUI
+// notify - vanilla font/scrollback, zero custom HUD. Drained on the
+// game thread from OnTick; falls back to the HUD log if GuiData is
+// unavailable.
 static void chatDisplay(const std::string &text) {
-    pushReplyLine(text);
     bt_exc_log("display", text);
+    std::lock_guard<std::mutex> lk(gChatOutMutex);
+    gChatOutQueue.push_back({text, -1});
+}
+static void drainChatOut() {
+    std::vector<std::pair<std::string, int>> q;
+    { std::lock_guard<std::mutex> lk(gChatOutMutex); q.swap(gChatOutQueue); }
+    if (q.empty()) return;
+    uintptr_t gui = resolveGuiData();
+    bool ok = gui && in_maps(gui + 0xb80, 8, "r", nullptr) &&
+              *(uintptr_t *)(gui + 0xb80) != 0;
+    {
+        char lb[256];
+        snprintf(lb, sizeof(lb), "drain n=%zu gui=0x%llx ok=%d",
+                 q.size(), (unsigned long long)gui, (int)ok);
+        bt_exc_log("chatout", lb);
+    }
+    if (!ok) { for (auto &t : q) pushReplyLine(t.first); return; }
+    using DispFn = void (*)(void *, const void *);
+    using AppendFn = void (*)(void *, const void *);
+    static DispFn dispFn = (DispFn)(gBase + 0x99b5ce0);
+    static AppendFn appendFn = (AppendFn)(gBase + 0x99b5ff0);
+    bool firstLog = true;
+    for (auto &qt : q) {
+        const std::string &t = qt.first;
+        int entryType = qt.second >= 0 ? qt.second : 4;
+        // Build libc++ __ndk1 string manually (assignFn ABI unverified):
+        // SSO (len<23): byte0 = len<<1, data at +1. Long: qword0 =
+        // (cap<<1)|1, ptr at +8, size at +16.
+        alignas(8) unsigned char buf[24] = {0};
+        size_t len = t.size();
+        if (len < 23) {
+            buf[0] = (unsigned char)(len << 1);
+            memcpy(buf + 1, t.data(), len);
+        } else {
+            char *p = (char *)malloc(len + 1);
+            memcpy(p, t.data(), len);
+            p[len] = 0;
+            size_t cap = len + 1;
+            *(size_t *)buf = (cap << 1) | 1;
+            *(size_t *)(buf + 8) = len;
+            *(size_t *)(buf + 16) = (size_t)p;
+            // leak acceptable: pusher copies the string; session-bounded.
+        }
+        if (firstLog) {
+            firstLog = false;
+            std::string rb;
+            bool okrb = readLibcxxString(buf, rb);
+            char lb[160];
+            snprintf(lb, sizeof(lb), "strbuild len=%zu readback_ok=%d rb=%.40s",
+                     len, (int)okrb, rb.c_str());
+            bt_exc_log("chatout", lb);
+        }
+        dispFn((void *)gui, buf);
+        {   // OreUI display list entry {string, int type} -> +0x188
+            alignas(8) unsigned char ent[32] = {0};
+            memcpy(ent, buf, 24);
+            *(int32_t *)(ent + 24) = entryType;
+            appendFn((void *)gui, ent);
+        }
+    }
 }
 
 static std::atomic<bool> gFmtTrace{false};
@@ -3566,7 +3694,7 @@ static void buildChatPopupVerts(const std::vector<std::string> &lines,
                                 bool goldFirst = false) {
     using LV = baritone::render::LineVertex;
     const float x0 = -0.96f, x1 = x1v;
-    const float lineH = 0.054f, pad = 0.014f;
+    const float lineH = 0.060f, pad = 0.014f;
     float top = (bottomY < 1e8f) ? bottomY + (float)lines.size() * lineH + pad : topY;
     float y1 = top - (float)lines.size() * lineH - pad;
     auto seg = [](std::vector<LV> &v, float ax, float ay, float bx, float by,
@@ -3580,8 +3708,8 @@ static void buildChatPopupVerts(const std::vector<std::string> &lines,
     seg(bg, x0, y1, x1, y1, 0.22f, 0.22f, 0.22f, 0.85f);
     seg(bg, x0, top, x0, y1, 0.22f, 0.22f, 0.22f, 0.85f);
     seg(bg, x1, top, x1, y1, 0.22f, 0.22f, 0.22f, 0.85f);
-    const float rowH = lineH * 0.92f / 7.f;
-    const float colW = 0.0062f;
+    const float rowH = 0.040f / 7.f;  // glyph height 0.040, line 0.060 (1.5x, no overlap)
+    const float colW = 0.0050f;
     for (size_t li = 0; li < lines.size(); li++) {
         bool gold = goldFirst && li == 0;
         float cr = gold ? 1.f : 0.92f, cg = gold ? 0.85f : 0.92f, cb = gold ? 0.30f : 0.92f;
@@ -3730,6 +3858,68 @@ static void OnRenderLevel(void *a0, void *a1, void *a2, void *a3) {
     }
 }
 
+static int64_t (*gOrigEndFrame)(void *, void *, void *, void *) = nullptr;
+static std::atomic<bool> gEndFrameDraw{false};
+// EXPERIMENT: exit-wrap BgfxFrameBuilder::endFrame (slot19) - draw after
+// the frame's world commands are flushed but (hopefully) before HUD
+// compositing, where the bound FB still holds terrain depth. Logs the
+// bound FB/viewport every ~10 s while enabled; toggle via fc
+// "overlay_world 1". Swap-time draw remains primary until proven.
+static int64_t OnEndFrame(void *a0, void *a1, void *a2, void *a3) {
+    int64_t r = gOrigEndFrame ? gOrigEndFrame(a0, a1, a2, a3) : 0;
+    if (gEndFrameDraw.load() && gOverlayInitTried && gLocalPlayer.load()) {
+        static std::atomic<uint64_t> efN{0};
+        if ((efN.fetch_add(1) % 600) == 0) {
+            int fb = -1, vp[4] = {0, 0, 0, 0};
+            auto gi = resolveGlGetIntegerv();
+            if (gi) { gi(0x8CA6, &fb); gi(0x0BA2, vp); }
+            char lb[256];
+            snprintf(lb, sizeof(lb), "fb=%d vp=%d,%d,%d,%d", fb, vp[0], vp[1], vp[2], vp[3]);
+            bt_exc_log("endframe", lb);
+        }
+        uintptr_t el = 0;
+        float eye[3] = {0, 0, 0}, rot[2] = {0, 0};
+        bool havePos = ecs_elem(kStateVectorVt, 36, el) && in_maps(el, 36, "r", nullptr);
+        if (havePos) memcpy(eye, (void *)el, 12);
+        uintptr_t rl = 0;
+        bool haveRot = ecs_elem(kActorRotVt, 16, rl) && in_maps(rl, 16, "r", nullptr);
+        if (haveRot) { float v[4]; memcpy(v, (void *)rl, 16); rot[0] = v[1]; rot[1] = v[0]; }
+        if (havePos && haveRot) {
+            float aspect = 16.0f / 9.0f;
+            { int vp2[4] = {0, 0, 1920, 1080}; auto gi = resolveGlGetIntegerv();
+              if (gi) { gi(0x0BA2, vp2); if (vp2[2] > 0 && vp2[3] > 0) aspect = (float)vp2[2] / (float)vp2[3]; } }
+            float vpm[16];
+            buildViewProj(eye[0], eye[1], eye[2], rot[0], rot[1], aspect, vpm);
+            std::vector<baritone::render::Vec3> path;
+            bool hasGoal = false, hasBreak = false, hasSel = false;
+            baritone::render::BlockPos goal, breakPos, s1, s2;
+            std::vector<baritone::render::BlockPos> highlights;
+            {
+                std::lock_guard<std::mutex> lk(gOverlayMutex);
+                path = gOvPath; hasGoal = gOvHasGoal; goal = gOvGoal;
+                hasBreak = gOvHasBreak; breakPos = gOvBreak;
+                hasSel = gOvHasSel; s1 = gOvSel1; s2 = gOvSel2;
+                highlights = gOvHighlights;
+            }
+            baritone::render::OverlaySettings os;
+            os.pathDepthTest = true; os.goalDepthTest = true;
+            os.duplicateOnTop = false; os.lineWidth = 2.5f;
+            os.boxInflate = -0.002f;
+            os.pathColor.a = 0.9f; os.nextSegmentColor.a = 0.9f;
+            os.goalColor.a = 0.9f; os.highlightColor.a = 0.9f;
+            baritone::render::RenderContext rc;
+            rc.viewportWidth = 1920; rc.viewportHeight = 1080;
+            gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm, path,
+                hasGoal ? std::optional<baritone::render::BlockPos>(goal) : std::nullopt,
+                hasBreak ? std::optional<baritone::render::BlockPos>(breakPos) : std::nullopt,
+                std::nullopt,
+                hasSel ? std::optional<baritone::render::BlockPos>(s1) : std::nullopt,
+                os, highlights);
+        }
+    }
+    return r;
+}
+
 static int OnSwapBuffers(void *dpy, void *surface) {
     gEglSwapHits.fetch_add(1);
     if (!gOverlayInitTried) {
@@ -3782,7 +3972,66 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 surfW = w; surfH = h;
             }
         }
-        if (setVp) setVp(0, 0, surfW, surfH);
+        {   // Normalize to landscape and align with the engine
+            // projection aspect (portrait-native EGL surfaces report
+            // swapped W/H on phones; engine proj aspect is canonical).
+            int vw = surfW, vh = surfH;
+            int vox = 0, voy = 0;
+            float projAsp = 0.f;
+            uintptr_t model3 = 0, hud3 = 0;
+            uintptr_t ci3 = resolve_client_instance(&model3, &hud3);
+            uintptr_t lr3 = 0, lrp3 = 0;
+            if (ci3 && in_maps(ci3 + 0x1b8, 8, "r", nullptr)) lr3 = *(uintptr_t *)(ci3 + 0x1b8);
+            if (lr3 && in_maps(lr3, 8, "r", nullptr) &&
+                *(uintptr_t *)lr3 == gBase + 0x13a55af0 &&
+                in_maps(lr3 + 0x430, 8, "r", nullptr))
+                lrp3 = *(uintptr_t *)(lr3 + 0x430);
+            if (lrp3 && in_maps(lrp3, 8, "r", nullptr) &&
+                *(uintptr_t *)lrp3 == gBase + 0x13a56340 &&
+                in_maps(lrp3 + 0xf74, 64, "r", nullptr)) {
+                float cand[16];
+                memcpy(cand, (void *)(lrp3 + 0xf74), 64);
+                if (cand[11] == -1.0f && cand[15] == 0.0f && fabsf(cand[0]) > 0.01f)
+                    projAsp = cand[5] / cand[0];
+            }
+            static uint64_t diagN = 0;
+            if ((++diagN % 600) == 0 && lrp3 && in_maps(lrp3, 8, "r", nullptr) &&
+                *(uintptr_t *)lrp3 == gBase + 0x13a56340 &&
+                in_maps(lrp3 + 0x41c, 12, "r", nullptr) &&
+                in_maps(lrp3 + 0x7d8, 64, "r", nullptr)) {
+                float camw[16]; memcpy(camw, (void *)(lrp3 + 0x7d8), 64);
+                float c41[3]; memcpy(c41, (void *)(lrp3 + 0x41c), 12);
+                float prm[16] = {0};
+                if (in_maps(lrp3 + 0xf74, 64, "r", nullptr))
+                    memcpy(prm, (void *)(lrp3 + 0xf74), 64);
+                uintptr_t lpD = gLocalPlayer.load();
+                float ep[3] = {0, 0, 0};
+                if (lpD && in_maps(lpD + 0x56c, 12, "r", nullptr))
+                    memcpy(ep, (void *)(lpD + 0x56c), 12);
+                char lb[640];
+                snprintf(lb, sizeof(lb),
+                    "surf=%dx%d preVp=%d,%d,%d,%d asp=%.3f camwT=%.2f,%.2f,%.2f c41=%.2f,%.2f,%.2f eye=%.2f,%.2f,%.2f pm0=%.3f pm5=%.3f pm10=%.3f pm11=%.2f pm14=%.3f pm15=%.2f",
+                    surfW, surfH, vpSaved[0], vpSaved[1], vpSaved[2], vpSaved[3], projAsp,
+                    camw[12], camw[13], camw[14], c41[0], c41[1], c41[2], ep[0], ep[1], ep[2],
+                    prm[0], prm[5], prm[10], prm[11], prm[14], prm[15]);
+                bt_exc_log("ovdiag", lb);
+            }
+            if (projAsp > 0.5f && projAsp < 4.0f) {
+                // Fit a proj-aspect rect into the surface (centered).
+                // Surface-aspect == proj-aspect (harness, normal phones)
+                // leaves the rect full-surface; pillarboxed blit dst
+                // rects (notched/wide phones) get matched exactly.
+                float surfAsp = (vh > 0) ? (float)vw / (float)vh : 0.f;
+                if (surfAsp > projAsp) {
+                    int pw = (int)lrintf((float)vh * projAsp);
+                    if (pw > 0 && pw <= vw) { vox = (vw - pw) / 2; vw = pw; }
+                } else if (surfAsp > 0.f && surfAsp < projAsp) {
+                    int ph = (int)lrintf((float)vw / projAsp);
+                    if (ph > 0 && ph <= vh) { voy = (vh - ph) / 2; vh = ph; }
+                }
+            }
+            if (setVp) setVp(vox, voy, vw, vh);
+        }
     }
     (void)surfW; (void)surfH;
     if (gOverlayInitTried && gLocalPlayer.load()) {
@@ -3915,7 +4164,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 bt_exc_log("popupdraw", "exec chatOpen=" + std::to_string((int)chatOpen) +
                                        " sugg=" + std::to_string(sugg.size()));
             std::vector<baritone::render::LineVertex> bgv, fgv;
-            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, 0.88f, 0.82f, -0.855f, true);
+            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, 0.88f, 0.82f, -0.16f, true);
             {
                 static uint64_t dbgN3 = 0;
                 if ((++dbgN3 % 5) == 0) {
@@ -4032,13 +4281,15 @@ static void apply_path_tick() {
             // an unreachable goal loops fill->calc->no_path forever.
             if (gGoalSpec.desc == gNoPathDesc) gNoPathStreak++;
             else { gNoPathStreak = 1; gNoPathDesc = gGoalSpec.desc; }
-            if (gNoPathStreak >= 3 && gBtActive) {
-                bt_exc_log("calc", "no_path x3, cancelling: " + gGoalSpec.desc);
-                baritone::bt::CommandResult cr = bt().runCommand("cancel", mono_ms());
-                (void)cr;
-                gHasGoal = false;
-                gExec.status = "no_path_cancelled";
-                gNoPathStreak = 0;
+            // Java: calc failure is delivered to the controlling
+            // process via calcFailed (MineProcess blacklists the
+            // closest target and repaths to the next). The host must
+            // NOT cancel the whole bot here.
+            if (gBtActive) {
+                gCalcFailedOnce.store(true);
+                if (gNoPathStreak == 1 || (gNoPathStreak % 10) == 0)
+                    bt_exc_log("calc", "no_path streak=" +
+                               std::to_string(gNoPathStreak) + ": " + gGoalSpec.desc);
             }
             // Native fallback: direct swim-steer toward the goal while in water.
             uintptr_t lp2 = gLocalPlayer.load();
@@ -5975,6 +6226,31 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("move ", 0) == 0) return cmd_move(cmd);
     if (cmd.rfind("look_at ", 0) == 0) return cmd_look_at(cmd);
     if (cmd.rfind("look ", 0) == 0) return cmd_look(cmd);
+    if (cmd.rfind("chat_test", 0) == 0) {
+        uintptr_t gui = resolveGuiData();
+        uintptr_t b80 = (gui && in_maps(gui + 0xb80, 8, "r", nullptr))
+                            ? *(uintptr_t *)(gui + 0xb80) : 0;
+        char b[384];
+        snprintf(b, sizeof(b),
+                 "{\"ok\":true,\"gui\":\"0x%llx\",\"b80\":\"0x%llx\"}",
+                 (unsigned long long)gui, (unsigned long long)b80);
+        gReply = b;
+        {
+            int tt = 4;
+            int tv = 0;
+            if (sscanf(cmd.c_str(), "chat_test %d", &tv) == 1) tt = tv;
+            std::string msg = std::string("\xC2\xA7" "d[Baritone]\xC2\xA7" "r VANILLA-TYPE-" + std::to_string(tt));
+            std::lock_guard<std::mutex> lk(gChatOutMutex);
+            gChatOutQueue.push_back({msg, tt});
+        }
+        return;
+    }
+    if (cmd.rfind("overlay_world", 0) == 0) {
+        gEndFrameDraw.store(cmd.find('1') != std::string::npos);
+        gReply = std::string("{\"ok\":true,\"world_draw\":") +
+                 (gEndFrameDraw.load() ? "true" : "false") + "}";
+        return;
+    }
     if (cmd.rfind("tp ", 0) == 0) return cmd_tp(cmd);
     if (cmd.rfind("asset_", 0) == 0) return cmd_asset(cmd);
     if (cmd.rfind("world_enter ", 0) == 0) return cmd_world_enter(cmd);
@@ -6332,13 +6608,23 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
     apply_touch_tick();
     apply_jump_tick();
     apply_path_tick();
+    drainChatOut();
     {
         uintptr_t lp0 = gLocalPlayer.load();
         if (lp0 && in_maps(lp0 + 0x1f0, 8, "r", nullptr))
             gClientLevelCache.store(*(uintptr_t *)(lp0 + 0x1f0));
     }
     if (gBtActive) {
-        bt().tick(make_player_state(), mono_ms(), true, false);
+        {   // AI/process/executor logic at true 20 Hz (Java tick rate);
+            // movement/look writes in apply_*_tick stay per-host-tick.
+            static uint64_t lastAiMs = 0;
+            uint64_t nowAi = mono_ms();
+            if (nowAi - lastAiMs >= 50) {
+                lastAiMs = nowAi;
+                bt().tick(make_player_state(), nowAi, true,
+                           gCalcFailedOnce.exchange(false));
+            }
+        }
         // Post-spawn stall watchdog: if the executor claims to be running
         // but the player has not moved for 2.5 s, clear the path so the
         // process re-issues it (transient seen when #goto is issued within
@@ -6900,7 +7186,10 @@ static void bt_setup() {
                 bt_exc_log("place", lb2);
             }
             if (!pok) continue;
-            if (!after.empty() && after != "minecraft:air") return true;
+            if (!after.empty() && after != "minecraft:air") {
+                snap_set_cell(x, y, z, after);
+                return true;
+            }
             return false; // clicked a valid face but placement did not take
         }
         return false;
@@ -6927,7 +7216,12 @@ static void bt_setup() {
         uintptr_t lp = gLocalPlayer.load();
         float p[3] = {0, 0, 0};
         if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
-        float dx = p[0] - (x + 0.5f), dy = p[1] - (y + 0.5f), dz = p[2] - (z + 0.5f);
+        float dx = p[0] < (float)x ? (float)x - p[0]
+                   : (p[0] > (float)x + 1.0f ? p[0] - ((float)x + 1.0f) : 0.0f);
+        float dy = p[1] < (float)y ? (float)y - p[1]
+                   : (p[1] > (float)y + 1.0f ? p[1] - ((float)y + 1.0f) : 0.0f);
+        float dz = p[2] < (float)z ? (float)z - p[2]
+                   : (p[2] > (float)z + 1.0f ? p[2] - ((float)z + 1.0f) : 0.0f);
         return sqrtf(dx * dx + dy * dy + dz * dz) <= reach;
     };
     h.use_firework = nullptr;
@@ -7117,6 +7411,9 @@ static void *install_hooks(void *) {
                          &gOrigChatSendPtr, 200);
         bt_exc_log("chat hook", rChat == 0 ? "ok" : "failed");
         bt_exc_log("render hook", "disabled38 (swap-time depth draw instead)");
+        int rEF = hook((void *)(gBase + 0x11926b90), (void *)&OnEndFrame,
+                       (void **)&gOrigEndFrame, 200);
+        bt_exc_log("endframe hook", rEF == 0 ? "ok" : "failed");
         int rIntent = hook((void *)(gBase + 0xce56e1c), (void *)&OnIntent,
                            (void **)&gOrigIntent, 200);
         bt_exc_log("intent hook", rIntent == 0 ? "ok" : "failed");
