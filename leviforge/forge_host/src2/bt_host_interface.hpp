@@ -301,6 +301,10 @@ namespace host {
 struct Hooks {
     // world observation
     std::string (*block_name)(int x, int y, int z) = nullptr;
+    // Live BlockSource name (block_name is the snapshot mirror).
+    std::string (*live_block_name)(int x, int y, int z) = nullptr;
+    // Snapshot-mirror name, "" when the cell is not in the snapshot.
+    std::string (*snapshot_name)(int x, int y, int z) = nullptr;
     bool (*chunk_loaded)(int x, int z) = nullptr;
     std::vector<EntityView> (*entities)() = nullptr;
     std::vector<std::string> (*scan_blocks)(const std::vector<std::string> &names,
@@ -340,6 +344,12 @@ inline void log(const std::string &s) { if (hooks().log) hooks().log(s); }
 inline void notify(const std::string &s, bool err) { if (hooks().notify) hooks().notify(s, err); }
 inline std::string block_name(int x, int y, int z) {
     return hooks().block_name ? hooks().block_name(x, y, z) : std::string("minecraft:air");
+}
+inline std::string live_block_name(int x, int y, int z) {
+    return hooks().live_block_name ? hooks().live_block_name(x, y, z) : std::string("minecraft:air");
+}
+inline std::string snapshot_name(int x, int y, int z) {
+    return hooks().snapshot_name ? hooks().snapshot_name(x, y, z) : std::string();
 }
 inline bool chunk_loaded(int x, int z) {
     return hooks().chunk_loaded ? hooks().chunk_loaded(x, z) : false;

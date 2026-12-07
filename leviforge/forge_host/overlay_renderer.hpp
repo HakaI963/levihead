@@ -236,6 +236,8 @@ struct OverlaySettings {
     Color breakColor = Color::red();
     Color placeColor = Color::blue();
     Color selectionColor = Color::cyan();
+    bool highlightDepthTest = true;
+    Color highlightColor = Color::cyan();
 };
 
 struct RenderContext {
@@ -261,6 +263,10 @@ struct OverlayFrame {
     BlockPos placePos{};
     bool hasSelection = false;
     BlockPos selection{};
+
+    // Top-N closest mine-target highlight boxes (cyan, depth-tested).
+    const BlockPos *highlights = nullptr;
+    std::size_t highlightCount = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -360,7 +366,8 @@ void main() {
                 const std::optional<BlockPos> &breakPos,
                 const std::optional<BlockPos> &placePos,
                 const std::optional<BlockPos> &selection,
-                const OverlaySettings &settings = OverlaySettings{}) {
+                const OverlaySettings &settings = OverlaySettings{},
+                const std::vector<BlockPos> &highlights = {}) {
         OverlayFrame frame;
         frame.viewProj = viewProj;
         frame.playerEye = playerEye;
@@ -374,6 +381,8 @@ void main() {
         if (placePos) frame.placePos = *placePos;
         frame.hasSelection = selection.has_value();
         if (selection) frame.selection = *selection;
+        frame.highlights = highlights.empty() ? nullptr : highlights.data();
+        frame.highlightCount = highlights.size();
         renderFrame(context, frame, settings);
     }
 
@@ -397,6 +406,9 @@ void main() {
         if (settings.renderSelectionBoxes && frame.hasSelection)
             addBox(frame.selection, settings.selectionColor, settings.selectionDepthTest,
                    settings);
+        for (std::size_t hi = 0; hi < frame.highlightCount; ++hi)
+            addBox(frame.highlights[hi], settings.highlightColor,
+                   settings.highlightDepthTest, settings);
 
         if (depthVertices_.empty() && overlayVertices_.empty()) return;
 

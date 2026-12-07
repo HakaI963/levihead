@@ -2871,6 +2871,33 @@ static void process_tick() {
  * by the renderer module at init time with dlsym; all GLES2 state is
  * saved/restored by overlay_renderer.hpp around the draw. */
 static void *gOrigSwap = nullptr;
+// GL entry points MUST be resolved from libGLESv2.so directly (like
+// overlay_renderer.hpp): RTLD_DEFAULT finds stubs that do not dispatch
+// to the game's GL context (glGetIntegerv returned 0,0,0,0 there).
+using BtViewportFn = void (*)(int, int, int, int);
+using BtGetIntFn = void (*)(unsigned, int *);
+static BtViewportFn resolveGlViewport() {
+    static BtViewportFn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        void *h = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_LOCAL);
+        if (h) fn = (BtViewportFn)dlsym(h, "glViewport");
+        if (!fn) fn = (BtViewportFn)dlsym(RTLD_DEFAULT, "glViewport");
+    }
+    return fn;
+}
+static BtGetIntFn resolveGlGetIntegerv() {
+    static BtGetIntFn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        void *h = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_LOCAL);
+        if (h) fn = (BtGetIntFn)dlsym(h, "glGetIntegerv");
+        if (!fn) fn = (BtGetIntFn)dlsym(RTLD_DEFAULT, "glGetIntegerv");
+    }
+    return fn;
+}
 static baritone::render::OverlayRenderer gOverlay;
 static bool gOverlayInitTried = false;
 static std::mutex gOverlayMutex;
@@ -2881,6 +2908,9 @@ static bool gOvHasTarget = false;
 static baritone::render::BlockPos gOvTarget;
 static bool gOvHasSel = false;
 static baritone::render::BlockPos gOvSel1, gOvSel2;
+static std::vector<baritone::render::BlockPos> gOvHighlights;
+static bool gOvHasBreak = false;
+static baritone::render::BlockPos gOvBreak;
 
 static void overlay_publish() {
     std::vector<baritone::render::Vec3> path;
@@ -2904,11 +2934,27 @@ static void overlay_publish() {
     bool hasSel = gSel.has1 && gSel.has2;
     baritone::render::BlockPos s1{gSel.p1.x, gSel.p1.y, gSel.p1.z};
     baritone::render::BlockPos s2{gSel.p2.x, gSel.p2.y, gSel.p2.z};
+    // Top-20 closest mine targets (cyan) + current break cell (red).
+    std::vector<baritone::render::BlockPos> highlights;
+    bool hasBreak = false;
+    baritone::render::BlockPos breakPos;
+    if (gBtActive && gBtPtr) {
+        for (auto &p : gBtPtr->processes().mine().highlightTargets(20))
+            highlights.push_back({p.x, p.y, p.z});
+        baritone::BlockPos bc;
+        if (gBtPtr->executor().currentBreakCell(bc)) {
+            hasBreak = true; breakPos = {bc.x, bc.y, bc.z};
+        } else if (gBtPtr->processes().mine().breakTarget(bc)) {
+            hasBreak = true; breakPos = {bc.x, bc.y, bc.z};
+        }
+    }
     std::lock_guard<std::mutex> lk(gOverlayMutex);
     gOvPath.swap(path);
     gOvHasGoal = hasGoal; gOvGoal = goal;
     gOvHasTarget = hasTarget; gOvTarget = target;
     gOvHasSel = hasSel; gOvSel1 = s1; gOvSel2 = s2;
+    gOvHighlights.swap(highlights);
+    gOvHasBreak = hasBreak; gOvBreak = breakPos;
 }
 
 static void mat4Mul(const float *a, const float *b, float *out) {
@@ -3040,6 +3086,7 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
  * the tick thread (getText at mcpe+0xa58fdd8 on [chat+0x9e0] service) and a
  * suggestion popup is drawn in NDC space by the swap-thread overlay. */
 static std::mutex gChatMutex;
+static std::atomic<bool> gChatClosePending{false};
 static bool gChatOpenSnap = false;
 static std::string gChatTextSnap;
 static std::vector<std::string> gChatSuggSnap;
@@ -3101,8 +3148,22 @@ static void pushReplyLine(const std::string &line) {
         clean += (char)c;
         i++;
     }
+    // Word-wrap at 38 chars so reply text never clips mid-word.
+    std::vector<std::string> wrapped;
+    {
+        std::string rest = clean;
+        while (rest.size() > 20) {
+            size_t cut = rest.rfind(' ', 20);
+            if (cut == std::string::npos || cut < 8) cut = 20;
+            wrapped.push_back(rest.substr(0, cut));
+            rest = rest.substr(cut);
+            while (!rest.empty() && rest[0] == ' ') rest.erase(rest.begin());
+        }
+        if (!rest.empty()) wrapped.push_back(rest);
+        if (wrapped.empty()) wrapped.push_back(clean);
+    }
     std::lock_guard<std::mutex> lk(gReplyMutex);
-    gReplyLines.push_back({clean, mono_ms()});
+    for (auto &w : wrapped) gReplyLines.push_back({w, mono_ms()});
     if (gReplyLines.size() > 6)
         gReplyLines.erase(gReplyLines.begin(),
                           gReplyLines.begin() + (long)(gReplyLines.size() - 6));
@@ -3209,6 +3270,7 @@ extern "C" int bt_chat_submit_handler(void *self, void *textObj, int64_t *outRes
         st = nl + 1;
     }
     bt_exc_log("chatsend", "handled");
+    gChatClosePending.store(true);
     *outRes = 1;
     return 1;
 }
@@ -3333,10 +3395,10 @@ static std::vector<std::string> buildChatSuggestions(const std::string &text) {
         if (ls != std::string::npos) pref = pref.substr(ls + 1);
         std::string low = pref;
         for (auto &ch : low) ch = (char)std::tolower((unsigned char)ch);
+        for (auto &ch : low) if (ch == '-') ch = '_';
         for (auto &cand : chatBlockCandidates()) {
             if (startsWith(cand, low)) {
                 pushCap("#" + cmd + " " + cand);
-                pushCap("#" + cmd + " " + cand + "s");
             }
         }
         {
@@ -3499,11 +3561,13 @@ static const char *const *chatGlyphRows(char c) {
 static void buildChatPopupVerts(const std::vector<std::string> &lines,
                                 std::vector<baritone::render::LineVertex> &bg,
                                 std::vector<baritone::render::LineVertex> &fg,
-                                float topY = -0.30f, float x1v = 0.32f) {
+                                float topY = -0.30f, float x1v = 0.32f,
+                                float bgAlpha = 0.62f, float bottomY = 1e9f,
+                                bool goldFirst = false) {
     using LV = baritone::render::LineVertex;
     const float x0 = -0.96f, x1 = x1v;
     const float lineH = 0.054f, pad = 0.014f;
-    float top = topY;
+    float top = (bottomY < 1e8f) ? bottomY + (float)lines.size() * lineH + pad : topY;
     float y1 = top - (float)lines.size() * lineH - pad;
     auto seg = [](std::vector<LV> &v, float ax, float ay, float bx, float by,
                   float r, float g, float b, float a) {
@@ -3511,18 +3575,25 @@ static void buildChatPopupVerts(const std::vector<std::string> &lines,
         v.push_back({bx, by, 0.f, r, g, b, a});
     };
     for (float y = top; y > y1; y -= 0.011f)
-        seg(bg, x0, y, x1, y, 0.f, 0.f, 0.f, 0.62f);
-    seg(bg, x0, top, x1, top, 1.f, 1.f, 1.f, 0.85f);
-    seg(bg, x0, y1, x1, y1, 1.f, 1.f, 1.f, 0.85f);
-    seg(bg, x0, top, x0, y1, 1.f, 1.f, 1.f, 0.85f);
-    seg(bg, x1, top, x1, y1, 1.f, 1.f, 1.f, 0.85f);
+        seg(bg, x0, y, x1, y, 0.f, 0.f, 0.f, bgAlpha);
+    seg(bg, x0, top, x1, top, 0.22f, 0.22f, 0.22f, 0.85f);
+    seg(bg, x0, y1, x1, y1, 0.22f, 0.22f, 0.22f, 0.85f);
+    seg(bg, x0, top, x0, y1, 0.22f, 0.22f, 0.22f, 0.85f);
+    seg(bg, x1, top, x1, y1, 0.22f, 0.22f, 0.22f, 0.85f);
     const float rowH = lineH * 0.92f / 7.f;
     const float colW = 0.0062f;
     for (size_t li = 0; li < lines.size(); li++) {
-        float cr = li == 0 ? 1.f : 0.95f, cg = li == 0 ? 0.92f : 0.95f, cb = li == 0 ? 0.35f : 0.95f;
+        bool gold = goldFirst && li == 0;
+        float cr = gold ? 1.f : 0.92f, cg = gold ? 0.85f : 0.92f, cb = gold ? 0.30f : 0.92f;
+        bool tagLine = lines[li].rfind("[Baritone]", 0) == 0;
         float cx = x0 + 0.016f;
         float lineTop = top - (float)li * lineH - pad * 0.5f;
+        int ci = 0;
         for (char ch : lines[li]) {
+            float pr = (tagLine && ci < 10) ? 0.78f : cr;
+            float pg = (tagLine && ci < 10) ? 0.45f : cg;
+            float pb = (tagLine && ci < 10) ? 1.00f : cb;
+            ci++;
             const char *const *rows = chatGlyphRows(ch);
             for (int r = 0; r < 7; r++) {
                 float yy = lineTop - (float)r * rowH - rowH * 0.5f;
@@ -3532,7 +3603,7 @@ static void buildChatPopupVerts(const std::vector<std::string> &lines,
                     if (on && runStart < 0) runStart = c;
                     if (!on && runStart >= 0) {
                         seg(fg, cx + (float)runStart * colW, yy, cx + (float)c * colW, yy,
-                            cr, cg, cb, 1.f);
+                            pr, pg, pb, 1.f);
                         runStart = -1;
                     }
                 }
@@ -3623,7 +3694,7 @@ static void OnRenderLevel(void *a0, void *a1, void *a2, void *a3) {
     {
         using GetIntFn = void (*)(unsigned, int *);
         static GetIntFn getInt = nullptr;
-        if (!getInt) getInt = (GetIntFn)dlsym(RTLD_DEFAULT, "glGetIntegerv");
+        if (!getInt) getInt = resolveGlGetIntegerv();
         if (getInt) getInt(0x0BA2, vp);
     }
     float aspect = (vp[2] > 0 && vp[3] > 0) ? (float)vp[2] / (float)vp[3] : 16.0f / 9.0f;
@@ -3641,6 +3712,7 @@ static void OnRenderLevel(void *a0, void *a1, void *a2, void *a3) {
     os.pathColor.a = 0.9f;
     os.nextSegmentColor.a = 0.9f;
     os.goalColor.a = 0.9f;
+            os.highlightColor.a = 0.9f;
     baritone::render::RenderContext rc;
     rc.viewportWidth = vp[2];
     rc.viewportHeight = vp[3];
@@ -3670,7 +3742,8 @@ static int OnSwapBuffers(void *dpy, void *surface) {
         bool anyActive;
         {
             std::lock_guard<std::mutex> lk(gOverlayMutex);
-            anyActive = !gOvPath.empty() || gOvHasGoal || gOvHasTarget || gOvHasSel;
+            anyActive = !gOvPath.empty() || gOvHasGoal || gOvHasTarget || gOvHasSel ||
+                        !gOvHighlights.empty() || gOvHasBreak;
         }
         {
             std::lock_guard<std::mutex> lk(gChatMutex);
@@ -3686,6 +3759,32 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             return 1;
         }
     }
+    // Full-surface viewport: Bedrock leaves a GUI-scaled sub-viewport
+    // bound at swap time, which squashed all NDC overlay drawing into
+    // the bottom-left quadrant. Draw into the true surface size.
+    int vpSaved[4] = {0, 0, 1920, 1080};
+    int surfW = 1920, surfH = 1080;
+    {
+        using GetIntFn = void (*)(unsigned, int *);
+        using ViewportFn = void (*)(int, int, int, int);
+        using QueryFn = int (*)(void *, void *, unsigned, int *);
+        static GetIntFn getInt = nullptr;
+        static ViewportFn setVp = nullptr;
+        static QueryFn querySurface = nullptr;
+        if (!getInt) getInt = resolveGlGetIntegerv();
+        if (!setVp) setVp = resolveGlViewport();
+        if (!querySurface) querySurface = (QueryFn)dlsym(RTLD_DEFAULT, "eglQuerySurface");
+        if (getInt) getInt(0x0BA2 /* GL_VIEWPORT */, vpSaved);
+        if (querySurface) {
+            int w = 0, h = 0;
+            if (querySurface(dpy, surface, 0x3056 /* EGL_WIDTH */, &w) &&
+                querySurface(dpy, surface, 0x3057 /* EGL_HEIGHT */, &h) && w > 0 && h > 0) {
+                surfW = w; surfH = h;
+            }
+        }
+        if (setVp) setVp(0, 0, surfW, surfH);
+    }
+    (void)surfW; (void)surfH;
     if (gOverlayInitTried && gLocalPlayer.load()) {
         uintptr_t el = 0;
         float eye[3] = {0, 0, 0}, rot[2] = {0, 0};
@@ -3699,7 +3798,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             {
                 using GetIntFn = void (*)(unsigned, int *);
                 static GetIntFn getInt = nullptr;
-                if (!getInt) getInt = (GetIntFn)dlsym(RTLD_DEFAULT, "glGetIntegerv");
+                if (!getInt) getInt = resolveGlGetIntegerv();
                 if (getInt) getInt(0x0BA2 /* GL_VIEWPORT */, vp);
             }
             float aspect = (vp[2] > 0 && vp[3] > 0) ? (float)vp[2] / (float)vp[3] : 16.0f / 9.0f;
@@ -3738,6 +3837,14 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 hasTarget = gOvHasTarget; target = gOvTarget;
                 hasSel = gOvHasSel; s1 = gOvSel1; s2 = gOvSel2;
             }
+            std::vector<baritone::render::BlockPos> highlights;
+            bool hasBreak = false;
+            baritone::render::BlockPos breakPos;
+            {
+                std::lock_guard<std::mutex> lk(gOverlayMutex);
+                highlights = gOvHighlights;
+                hasBreak = gOvHasBreak; breakPos = gOvBreak;
+            }
             if (gProbeEnabled.load() && gProbeFound.load()) {
                 hasGoal = true;
                 goal = {gProbeX.load(), gProbeY.load(), gProbeZ.load()};
@@ -3754,6 +3861,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             os.pathColor.a = 0.9f;
             os.nextSegmentColor.a = 0.9f;
             os.goalColor.a = 0.9f;
+            os.highlightColor.a = 0.9f;
             baritone::render::RenderContext rc;
             rc.viewportWidth = vp[2];
             rc.viewportHeight = vp[3];
@@ -3772,10 +3880,10 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm,
                             path,
                             hasGoal ? std::optional<baritone::render::BlockPos>(goal) : std::nullopt,
-                            hasTarget ? std::optional<baritone::render::BlockPos>(target) : std::nullopt,
+                            hasBreak ? std::optional<baritone::render::BlockPos>(breakPos) : std::nullopt,
                             std::nullopt,
                             hasSel ? std::optional<baritone::render::BlockPos>(s1) : std::nullopt,
-                            os);
+                            os, highlights);
             gOverlayDrawCalls.fetch_add(1);
             {
                 using GetErrFn = unsigned (*)();
@@ -3800,22 +3908,14 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             sugg = gChatSuggSnap;
             snapText = gChatTextSnap;
         }
-        {
-            static uint64_t dbgN2 = 0;
-            if ((++dbgN2 % 30) == 0) {
-                char lb[224];
-                snprintf(lb, sizeof(lb), "chatOpen=%d sugg=%zu init=%d text=%.24s",
-                         (int)chatOpen, sugg.size(), (int)gOverlayInitTried, snapText.c_str());
-                bt_exc_log("popupdbg", lb);
-            }
-        }
+        (void)snapText;
         if (!sugg.empty() && gOverlayInitTried) {
             static uint64_t dbgExec = 0;
             if ((++dbgExec % 120) == 0)
                 bt_exc_log("popupdraw", "exec chatOpen=" + std::to_string((int)chatOpen) +
                                        " sugg=" + std::to_string(sugg.size()));
             std::vector<baritone::render::LineVertex> bgv, fgv;
-            buildChatPopupVerts(sugg, bgv, fgv);
+            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, 0.88f, 0.82f, -0.855f, true);
             {
                 static uint64_t dbgN3 = 0;
                 if ((++dbgN3 % 5) == 0) {
@@ -3837,6 +3937,12 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                     bt_exc_log("popup", lb);
                 }
             }
+            {
+                using ViewportFn = void (*)(int, int, int, int);
+                static ViewportFn setVpP = nullptr;
+                if (!setVpP) setVpP = resolveGlViewport();
+                if (setVpP) setVpP(0, 0, surfW, surfH);
+            }
             if (!bgv.empty()) gOverlay.renderCustomVerts(bgv, 9.0f);
             if (!fgv.empty()) gOverlay.renderCustomVerts(fgv, 4.0f);
         }
@@ -3855,13 +3961,25 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             float fade = age < 7000 ? 1.0f : 1.0f - (float)(age - 7000) / 3000.0f;
             if (fade > 0.05f) {
                 std::vector<baritone::render::LineVertex> bgv, fgv;
-                buildChatPopupVerts(lines, bgv, fgv, 0.95f, 0.35f);
+                buildChatPopupVerts(lines, bgv, fgv, -0.30f, -0.12f, 0.72f, -0.18f);
                 for (auto &v : bgv) v.a *= fade;
                 for (auto &v : fgv) v.a *= fade;
+                {
+                    using ViewportFn = void (*)(int, int, int, int);
+                    static ViewportFn setVpR2 = nullptr;
+                    if (!setVpR2) setVpR2 = resolveGlViewport();
+                    if (setVpR2) setVpR2(0, 0, surfW, surfH);
+                }
                 if (!bgv.empty()) gOverlay.renderCustomVerts(bgv, 9.0f);
                 if (!fgv.empty()) gOverlay.renderCustomVerts(fgv, 4.0f);
             }
         }
+    }
+    {
+        using ViewportFn = void (*)(int, int, int, int);
+        static ViewportFn setVpR = nullptr;
+        if (!setVpR) setVpR = resolveGlViewport();
+        if (setVpR) setVpR(vpSaved[0], vpSaved[1], vpSaved[2], vpSaved[3]);
     }
     if (gOrigSwap)
         return ((int (*)(void *, void *))gOrigSwap)(dpy, surface);
@@ -6296,6 +6414,26 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
                 ctext = best;
                 if (anyOk) chatOpen = true;
             }
+            // Auto-close chat after a '#' submit, vanilla-style: invoke
+            // MinecraftScreenController slot13 exit (0xa88d65c) on the
+            // ChatScreenController. Guarded to screen-type 0 (type 1
+            // would show the exit-gamewarning dialog instead).
+            if (gChatClosePending.load()) {
+                gChatClosePending.store(false);
+                if (chatObj && in_maps(chatObj + 0x8e8, 4, "r", nullptr) &&
+                    *(int *)(chatObj + 0x8e8) == 0) {
+                    using ExitFn = int (*)(void *);
+                    auto exitFn = (ExitFn)(gBase + 0xa88d65c);
+                    bt_exc_log("chatauto", "closing chat via slot13 exit");
+                    exitFn((void *)chatObj);
+                    std::lock_guard<std::mutex> lk2(gChatMutex);
+                    gChatOpenSnap = false;
+                    gChatTextSnap.clear();
+                    gChatSuggSnap.clear();
+                } else {
+                    bt_exc_log("chatauto", "close skipped (no chatObj or type!=0)");
+                }
+            }
         }
         std::vector<std::string> sugg;
         if (chatOpen && !ctext.empty() && ctext[0] == '#')
@@ -6594,6 +6732,18 @@ static void bt_setup() {
         if (it == gCoordMap.end()) return "minecraft:air";
         return gSnap.nameOf(it->second);
     };
+    h.live_block_name = [](int x, int y, int z) -> std::string {
+        uintptr_t bs = resolve_block_source();
+        if (!bs) return "minecraft:air";
+        uintptr_t bb = 0;
+        return block_name_at(bs, x, y, z, &bb);
+    };
+    h.snapshot_name = [](int x, int y, int z) -> std::string {
+        std::lock_guard<std::mutex> lk(gSnapMutex);
+        auto it = gCoordMap.find({x, y, z});
+        if (it == gCoordMap.end()) return std::string();
+        return gSnap.nameOf(it->second);
+    };
     h.chunk_loaded = [](int, int) { return true; };
     h.entities = []() {
         std::vector<EntityView> out;
@@ -6637,6 +6787,10 @@ static void bt_setup() {
         // cells from the in-progress fill and churn refills endlessly.
         if (gFill.active && gFill.done < gFill.total) return rows;
         std::lock_guard<std::mutex> lk(gSnapMutex);
+        // Collect ALL matches then sort nearest-first before truncating:
+        // truncating in hash-iteration order made common blocks (grass)
+        // return arbitrary far cells while near ones were never reached.
+        std::vector<std::pair<double, std::string>> found;
         for (auto &kv : gCoordMap) {
             if (std::abs(kv.first.x - cx) > radius || std::abs(kv.first.z - cz) > radius ||
                 std::abs(kv.first.y - cy) > radius)
@@ -6648,13 +6802,19 @@ static void bt_setup() {
                        nm.compare(nm.size() - (w.size() - 1), std::string::npos, w.substr(1)) == 0)
                     : (nm == w);
                 if (match) {
-                    rows.push_back(std::to_string(kv.first.x) + "," + std::to_string(kv.first.y) +
-                                   "," + std::to_string(kv.first.z) + "," + nm);
+                    double dx = kv.first.x - cx, dy = kv.first.y - cy, dz = kv.first.z - cz;
+                    found.push_back({dx * dx + dy * dy + dz * dz,
+                                     std::to_string(kv.first.x) + "," + std::to_string(kv.first.y) +
+                                     "," + std::to_string(kv.first.z) + "," + nm});
                     break;
                 }
             }
-            if (rows.size() > 512) break;
         }
+        std::stable_sort(found.begin(), found.end(),
+                         [](const auto &a, const auto &b) { return a.first < b.first; });
+        if (found.size() > 512) found.resize(512);
+        rows.reserve(found.size());
+        for (auto &f : found) rows.push_back(std::move(f.second));
         return rows;
     };
     h.height_at = [](int x, int z) {
@@ -6896,6 +7056,10 @@ static std::string bt_telemetry() {
             for (int i = 0; i < 32; i++) snprintf(mahex + i * 2, 3, "%02x", mb[i]);
         }
         snprintf(tb + strlen(tb), sizeof(tb) - strlen(tb), ",\"mattrs\":\"%s\"", mahex);
+    if (gBtPtr) {
+        snprintf(tb + strlen(tb), sizeof(tb) - strlen(tb), ",\"exec_detail\":\"%s\"",
+                 gBtPtr->executor().detail().c_str());
+    }
     }
     return std::string(tb);
 }

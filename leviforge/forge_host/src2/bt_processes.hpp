@@ -212,6 +212,7 @@ inline bool mineKnownBlock(const std::string &b) {
 inline std::string mineNormalizeToken(const std::string &tok, bool &ok) {
     ok = true;
     std::string b = tok;
+    for (auto &ch : b) if (ch == '-') ch = '_';
     if (b.rfind("minecraft:", 0) == 0) b = b.substr(10);
     if (b == "log" || b == "logs") return "*_log";
     if (b == "ore" || b == "ores") return "*_ore";
@@ -268,13 +269,19 @@ inline std::string mineSuggestBlock(const std::string &tok) {
 class MineProcess final : public IProcess {
     std::string targets_;                 // comma-separated block names
     int quantity_ = 0;
-    std::vector<BlockPos> locations_, blacklist_, dropped_;
+    std::vector<BlockPos> locations_, blacklist_, dropped_, highlighted_;
     std::map<BlockPos, uint64_t, BlockPosLess> loiter_;
     int tickCounter_ = 0;
     BlockPos origin_{0, 0, 0};
     bool originSet_ = false;
     std::unique_ptr<Goal> goals_;
     int clickAttempts_ = 0;
+    BlockPos lastDirectBreak_{0, 0, 0};
+    bool hasDirectBreak_ = false;
+    // stuck-blacklist tracking (no movement + no mined tracked cell)
+    uint64_t noProgSinceMs_ = 0;
+    BlockPos noProgPos_{0, 0, 0};
+    int noProgAirCount_ = -1;
 
     bool targetMatch(const std::string &n) const {
         size_t start = 0;
@@ -302,8 +309,15 @@ class MineProcess final : public IProcess {
         bool found = false;
         double best = 1e308;
         BlockPos bestP{0, 0, 0};
+        auto directCand = [&](const BlockPos &p) {
+            int dx = p.x - fp.x, dz = p.z - fp.z, dy = p.y - fp.y;
+            int adx = dx < 0 ? -dx : dx, adz = dz < 0 ? -dz : dz;
+            if (dx == 0 && dz == 0) return dy >= 0;
+            if (adx > 1 || adz > 1) return false;
+            return dy >= -1 && dy <= 4;
+        };
         for (auto p : locations_) {
-            if (p.x != fp.x || p.z != fp.z || p.y < fp.y) continue;
+            if (!directCand(p)) continue;
             if (is_air_name(host::block_name(p.x, p.y, p.z))) continue;
             double d = hostDistSq(lastCtxPs_, p);
             if (d < best) { best = d; bestP = p; found = true; }
@@ -362,6 +376,13 @@ class MineProcess final : public IProcess {
             filtered.resize(S.mineMaxOreLocationsCount);
         locations_.clear();
         for (auto &sc : filtered) locations_.push_back(sc.pos);
+        // Cache overlay highlights at refresh cadence (closest-first
+        // live cells) so per-tick publish stays O(1).
+        highlighted_.clear();
+        for (auto &p : locations_) {
+            if ((int)highlighted_.size() >= 20) break;
+            if (!is_air_name(host::block_name(p.x, p.y, p.z))) highlighted_.push_back(p);
+        }
         // dropped items (MineProcess.a():354-368)
         dropped_.clear();
         if (S.mineScanDroppedItems) {
@@ -381,12 +402,24 @@ class MineProcess final : public IProcess {
     RuntimeSettings lastS_;
 
 public:
+    // Overlay: closest-first highlight boxes (live cells only).
+    std::vector<BlockPos> highlightTargets(int maxN) const {
+        std::vector<BlockPos> out = highlighted_;
+        if ((int)out.size() > maxN) out.resize((size_t)maxN);
+        return out;
+    }
+    bool breakTarget(BlockPos &out) const {
+        if (!hasDirectBreak_) return false;
+        out = lastDirectBreak_;
+        return true;
+    }
     bool isActive(const ProcessContext &) override { return !targets_.empty(); }
     std::string displayName(const ProcessContext &) const override {
         return "Mine " + targets_;
     }
     void onLostControl() override {
-        targets_.clear(); locations_.clear(); blacklist_.clear(); dropped_.clear();
+        targets_.clear(); locations_.clear(); highlighted_.clear();
+        blacklist_.clear(); dropped_.clear(); hasDirectBreak_ = false;
         loiter_.clear(); goals_.reset(); originSet_ = false;
     }
     bool command(const std::vector<std::string> &args, std::string &reply,
@@ -456,6 +489,7 @@ public:
     PathingCommand tick(ProcessContext &ctx) override {
         const RuntimeSettings &S = ctx.s();
         lastCtxPs_ = ctx.ps; lastS_ = S;
+        hasDirectBreak_ = false;
         if (targets_.empty()) return {};
 
         // quantity satisfied (Java :128-136)
@@ -489,6 +523,38 @@ public:
         for (auto it = loiter_.begin(); it != loiter_.end();)
             if (ctx.nowMs > it->second) it = loiter_.erase(it); else ++it;
 
+        // Stuck blacklist: only when CLOSE to a target (<=6 blocks) and
+        // no movement, no Y change, and no tracked cell mined for 6 s
+        // -> drop the closest target and force a fresh goal build.
+        // (Long-distance canopy traversal is slow but legitimate; the
+        // executor's own NEEDS_REPATH handles travel wedges.)
+        if (!locations_.empty()) {
+            int airCount = 0;
+            for (auto &p : locations_)
+                if (is_air_name(host::block_name(p.x, p.y, p.z))) airCount++;
+            BlockPos fp = ctx.ps.feet();
+            double movedSq = (double)(fp.x - noProgPos_.x) * (fp.x - noProgPos_.x) +
+                             (double)(fp.z - noProgPos_.z) * (fp.z - noProgPos_.z);
+            double closestSq = 1e308;
+            for (auto &p : locations_) closestSq = std::min(closestSq, hostDistSq(ctx.ps, p));
+            if (noProgAirCount_ < 0 || airCount != noProgAirCount_ || movedSq > 0.5625 ||
+                fp.y != noProgPos_.y) {
+                noProgAirCount_ = airCount; noProgPos_ = fp; noProgSinceMs_ = ctx.nowMs;
+            } else if (ctx.nowMs - noProgSinceMs_ > 6000 && closestSq <= 36.0) {
+                auto it = std::min_element(locations_.begin(), locations_.end(),
+                    [&](const BlockPos &a, const BlockPos &b) {
+                        return hostDistSq(ctx.ps, a) < hostDistSq(ctx.ps, b);
+                    });
+                if (it != locations_.end()) {
+                    blacklist_.push_back(*it);
+                    locations_.erase(it);
+                }
+                goals_.reset();
+                noProgSinceMs_ = ctx.nowMs; noProgAirCount_ = airCount; noProgPos_ = fp;
+                host::log("[mine] stuck 6s near target: blacklisted closest");
+            }
+        }
+
         // periodic world rescan (:180-191)
         long interval = S.mineGoalUpdateInterval * 33;  // host tick ~= 660 Hz vs Java 20 Hz
         if (interval != 0 && (tickCounter_++ % interval) == 0) refresh(ctx);
@@ -501,14 +567,22 @@ public:
             bool found = false;
             double best = 1e308;
             BlockPos bestP{0, 0, 0};
+            auto directCand = [&](const BlockPos &p) {
+                int dx = p.x - fp.x, dz = p.z - fp.z, dy = p.y - fp.y;
+                int adx = dx < 0 ? -dx : dx, adz = dz < 0 ? -dz : dz;
+                if (dx == 0 && dz == 0) return dy >= 0;
+                if (adx > 1 || adz > 1) return false;
+                return dy >= -1 && dy <= 4;
+            };
             for (auto p : locations_) {
-                if (p.x != fp.x || p.z != fp.z || p.y < fp.y) continue;
+                if (!directCand(p)) continue;
                 if (is_air_name(host::block_name(p.x, p.y, p.z))) continue;
                 if (!host::reachable(p.x, p.y, p.z, 4.5f)) continue;
                 double d = hostDistSq(ctx.ps, p);
                 if (d < best) { best = d; bestP = p; found = true; }
             }
             if (found && !avoidBreakingAt(bestP.x, bestP.y, bestP.z, S)) {
+                lastDirectBreak_ = bestP; hasDirectBreak_ = true;
                 float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, ctx.ps.y, bestP.z + 0.5);
                 float pit = pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, bestP.y + 0.5, bestP.z + 0.5);
                 host::set_look(yaw, pit);
@@ -517,8 +591,19 @@ public:
             }
         }
 
+        // Closest-first against CURRENT feet; cap the composite goal
+        // to the closest 20 so A* always heads for the nearest target.
+        // Skip the block directly under the player's feet (no panic
+        // digging of the block being stood on, e.g. grass_block).
+        std::stable_sort(locations_.begin(), locations_.end(),
+                         [&](const BlockPos &a, const BlockPos &b) {
+                             return hostDistSq(ctx.ps, a) < hostDistSq(ctx.ps, b);
+                         });
         std::vector<const Goal *> gs;
         for (auto p : locations_) {
+            if ((int)gs.size() >= 20) break;
+            if (p.x == ctx.ps.feet().x && p.z == ctx.ps.feet().z &&
+                p.y == ctx.ps.feet().y - 1) continue;
             std::string up = host::block_name(p.x, p.y + 1, p.z);
             bool fallingUp = is_falling_name(up);
             if (!S.forceInternalMining) {

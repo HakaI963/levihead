@@ -75,6 +75,7 @@ public:
         lastRightClickMs_ = 0;
         lastJumpMs_ = 0;
         breakAttempts_ = 0;
+        placeFailCount_ = 0;
         stepTicks_ = 0;
         stepStartMs_ = 0;
         sprintCarry_ = false;
@@ -92,6 +93,11 @@ public:
     }
 
     // Main entry point -- call once per game tick from OnTick.
+    bool currentBreakCell(BlockPos &out) const {
+        if (lastBreaks_.empty()) return false;
+        out = lastBreaks_.front();
+        return true;
+    }
     ExecStatus tick(const ExecutorContext &ctx) {
         const RuntimeSettings &S = *ctx.settings;
         if (ctx.paused) { host::stop_move(); stepStartMs_ = 0; return status_; }
@@ -232,6 +238,8 @@ private:
     uint64_t lastRightClickMs_ = 0, lastJumpMs_ = 0;
     double lastX_ = 1e30, lastZ_ = 1e30;
     int breakAttempts_ = 0, stepTicks_ = 0;
+    BlockPos placeFailCell_{0, 0, 0};
+    int placeFailCount_ = 0;
     uint64_t stepStartMs_ = 0;
     bool sprintCarry_ = false;
 
@@ -282,23 +290,68 @@ private:
             uint64_t interval = (uint64_t)std::max(1L, S.blockBreakSpeed) * 50ULL;
             if (now - lastBreakMs_ >= interval) {
                 if (avoidBreakingAt(p.x, p.y, p.z, S)) continue;
-                host::break_block(p.x, p.y, p.z);
+                bool okB = host::break_block(p.x, p.y, p.z);
                 lastBreakMs_ = now;
+                if (!okB && is_air_name(host::live_block_name(p.x, p.y, p.z))) {
+                    // Phantom snapshot cell (already air live): treat as
+                    // cleared instead of retrying forever.
+                    continue;
+                }
                 ++breakAttempts_;
                 lastProgressMs_ = now;          // breaking counts as progress
+                if (!okB && breakAttempts_ >= 6) {
+                    status_ = ExecStatus::NEEDS_REPATH;
+                    detail_ = "break_fail_repath";
+                    breakAttempts_ = 0;
+                    return true;
+                }
             }
             return true;
         }
-        // Throwaway placement for bridging / pillaring: the movement state
-        // machine asked for SNEAK + CLICK_RIGHT, or a place cell is unsupported.
+        // Placement gate: only Pillar, or Traverse bridging over a true
+        // LIVE air drop below dest. Snapshot holes (unknown cells read
+        // as air) must not trigger bridges when real ground exists;
+        // mined holes (snapshot solid, live air) repath instead of
+        // placing stone over the block we just dug.
+        {
+            MoveType mt = steps_[idx_].type;
+            std::string liveBelow = host::live_block_name(mc.dest.x, mc.dest.y - 1, mc.dest.z);
+            bool liveStand = !liveBelow.empty() && is_standable_name(liveBelow);
+            bool bridgeOk = mt == MoveType::Traverse && !liveStand &&
+                            is_air_name(liveBelow);
+            if (bridgeOk) {
+                std::string sn = host::snapshot_name(mc.dest.x, mc.dest.y - 1, mc.dest.z);
+                if (!sn.empty() && is_standable_name(sn)) {
+                    status_ = ExecStatus::NEEDS_REPATH;
+                    detail_ = "hole_repath";
+                    places.clear();
+                    return true;
+                }
+            }
+            bool placeOk = S.allowPlace && (mt == MoveType::Pillar || bridgeOk);
+            if (!placeOk) places.clear();
+        }
         for (auto p : places) {
             if (is_standable_name(host::block_name(p.x, p.y, p.z))) continue;
             if (!mc.hasThrowaway()) continue;
             uint64_t interval = (uint64_t)std::max(1L, S.rightClickSpeed) * 50ULL;
             if (now - lastRightClickMs_ < interval) break;
             host::stop_move();
-            host::place_block(p.x, p.y, p.z);
+            bool okP = host::place_block(p.x, p.y, p.z);
             lastRightClickMs_ = now;
+            if (!okP) {
+                if (p == placeFailCell_) ++placeFailCount_;
+                else { placeFailCell_ = p; placeFailCount_ = 1; }
+                if (placeFailCount_ >= 3) {
+                    status_ = ExecStatus::NEEDS_REPATH;
+                    detail_ = "place_fail_repath";
+                    placeFailCount_ = 0;
+                    return true;
+                }
+                return true; // retry next interval (aim may settle)
+            }
+            placeFailCount_ = 0;
+            lastProgressMs_ = now;
             return true;
         }
         (void)fp;
@@ -307,7 +360,17 @@ private:
 
     void applyClicks(MoveContext &mc, const RuntimeSettings &S, uint64_t now, bool finalStep) {
         (void)finalStep;
-        if (last_.clickRight) {
+        MoveType mt = steps_[idx_].type;
+        std::string liveBelow2 = host::live_block_name(mc.dest.x, mc.dest.y - 1, mc.dest.z);
+        bool liveStand2 = !liveBelow2.empty() && is_standable_name(liveBelow2);
+        bool bridgeOk = mt == MoveType::Traverse && !liveStand2 &&
+                        is_air_name(liveBelow2);
+        if (bridgeOk) {
+            std::string sn2 = host::snapshot_name(mc.dest.x, mc.dest.y - 1, mc.dest.z);
+            if (!sn2.empty() && is_standable_name(sn2)) bridgeOk = false;
+        }
+        bool placeOk = S.allowPlace && (mt == MoveType::Pillar || bridgeOk);
+        if (last_.clickRight && placeOk) {
             uint64_t interval = (uint64_t)std::max(1L, S.rightClickSpeed) * 50ULL;
             if (now - lastRightClickMs_ >= interval) {
                 BlockPos t = mc.dest;
@@ -409,8 +472,10 @@ private:
                                   ax + 0.5, ctx.ps.y, az + 0.5),
                            pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,
                                     ax + 0.5, fp.y + h + 0.5, az + 0.5));
-            host::break_block(ax, fp.y + h, az);
-            broke = true;
+            bool okW = host::break_block(ax, fp.y + h, az);
+            if (!okW && is_air_name(host::live_block_name(ax, fp.y + h, az)))
+                continue; // phantom snapshot cell: already air live
+            broke = okW;
             break;
         }
         if (broke) {
@@ -418,16 +483,16 @@ private:
             stuckSinceMs_ = 0;
             return;
         }
-        // Pillar out if the wedge persists and a throwaway is available.
-        if (breakAttempts_ >= 3 && S.allowPlace && is_standable_name(host::block_name(fp.x, fp.y - 1, fp.z))) {
-            if (mcHasThrowaway(S)) {
-                host::stop_move();
-                host::place_block(fp.x, fp.y, fp.z);
-                host::pulse_jump(0.42f, 150);
-                lastProgressMs_ = now;
-                stuckSinceMs_ = 0;
-                breakAttempts_ = 0;
-            }
+        // No panic placement: if front-column breaking also fails,
+        // bail to repath (host recalculates; MineProcess blacklists
+        // its closest target after its own stuck window).
+        if (breakAttempts_ >= 3) {
+            host::stop_move();
+            status_ = ExecStatus::NEEDS_REPATH;
+            detail_ = "stuck_repath";
+            stuckSinceMs_ = 0;
+            breakAttempts_ = 0;
+            return;
         }
         stuckSinceMs_ = now;    // re-arm the failure timeout
     }
