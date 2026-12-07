@@ -701,11 +701,22 @@ public:
                          [&](const BlockPos &a, const BlockPos &b) {
                              return hostDistSq(ctx.ps, a) < hostDistSq(ctx.ps, b);
                          });
+        // Skip floating disconnected logs (cell below is leaves/air and
+        // not a target): stranded top logs inside canopies are
+        // unreachable and caused stuck-blacklist loops with no motion.
+        auto isFloating = [&](const BlockPos &p) {
+            std::string bn = host::block_name(p.x, p.y - 1, p.z);
+            if (targetMatch(bn)) return false;
+            return is_air_name(bn) || bn.find("leaves") != std::string::npos;
+        };
+        size_t nonFloating = 0;
+        for (auto &p : locations_) if (!isFloating(p)) ++nonFloating;
         std::vector<const Goal *> gs;
         for (auto p : locations_) {
             if ((int)gs.size() >= 20) break;
             if (p.x == ctx.ps.feet().x && p.z == ctx.ps.feet().z &&
                 p.y == ctx.ps.feet().y - 1) continue;
+            if (nonFloating > 0 && isFloating(p)) continue;
             std::string up = host::block_name(p.x, p.y + 1, p.z);
             bool fallingUp = is_falling_name(up);
             if (!S.forceInternalMining) {

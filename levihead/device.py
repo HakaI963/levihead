@@ -98,16 +98,20 @@ class Android:
                            "grep -oE 'Display #[0-9]+'")
         return out if f"Display #{out}" in displays else ""
 
-    def ensure_headless_display(self) -> str:
-        vid = self.virtual_display_id()
-        if vid:
-            return vid
+    def set_display_size(self, width: int, height: int, density: int = 240) -> None:
+        """Persist virtual-display size (HeadlessService reads display.conf
+        at engine start; RootDisplayMain accepts width/height directly)."""
+        self.sh("printf 'width=%d\\nheight=%d\\ndensity=%d\\n' > "
+                "/data/user/0/dev.levihead.terminal/files/display.conf"
+                % (int(width), int(height), int(density)), timeout=30)
+
+    def _restart_headless_display(self) -> str:
+        import time
         self.sh("am force-stop dev.levihead.terminal 2>&1", timeout=60)
         self.sh("rm -f /data/user/0/dev.levihead.terminal/files/vd_id.txt "
                 "2>/dev/null", timeout=60)
         self.sh("am start-foreground-service -n "
                 "dev.levihead.terminal/.HeadlessService 2>&1", timeout=60)
-        import time
         for _ in range(30):
             time.sleep(0.5)
             vid = self.virtual_display_id()
@@ -116,6 +120,16 @@ class Android:
                         f"cmd display power-reset {vid} 2>/dev/null", timeout=30)
                 return vid
         return ""
+
+    def ensure_headless_display(self, width: int | None = None,
+                                  height: int | None = None) -> str:
+        if width and height:
+            self.set_display_size(width, height)
+            return self._restart_headless_display()
+        vid = self.virtual_display_id()
+        if vid:
+            return vid
+        return self._restart_headless_display()
 
     # -- launcher paths ---------------------------------------------------
     @property
@@ -223,6 +237,13 @@ class Android:
         except OSError as exc:
             return {"available": False, "error": str(exc)}
         out: dict[str, Any] = {"available": True, "raw": raw}
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    out.update(parsed)
+            except Exception:
+                pass
         for key, val in re.findall(r"(\w+)=([^\s]+)", raw):
             out[key] = val
         return out

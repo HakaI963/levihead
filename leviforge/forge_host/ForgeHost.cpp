@@ -2077,6 +2077,7 @@ static std::atomic<bool> gVelActive{false};
 static std::atomic<uint64_t> gVelUntilMs{0};
 static std::atomic<float> gVelX{0}, gVelY{0}, gVelZ{0};
 static std::atomic<float> gNativeFwd{0}, gNativeStrafe{0};
+static std::atomic<bool> gNativeSprintWant{false};
 static std::atomic<bool> gNativeJump{false};
 static std::atomic<bool> gNativeLook{false};
 static std::atomic<float> gNativeYaw{0}, gNativePitch{0};
@@ -2119,7 +2120,8 @@ static void apply_native_tick() {
                 // Real sprint trigger (SprintTriggerSystem doIntentTick):
                 // MI word0 bit8 is copied to MI+0x60 bit1 by the input
                 // writer; the intent system reads +0x60 bit1 directly.
-                if (gNativeFwd.load() > 0.5f && gSettings.getBool("allowSprint", true)) {
+                if (gNativeFwd.load() > 0.5f && gNativeSprintWant.load() &&
+                    gSettings.getBool("allowSprint", true)) {
                     *(unsigned char *)(el + 1) |= 0x01;    // word0 bit8
                     *(unsigned char *)(el + 0x60) |= 0x02; // +0x60 bit1
                     // Belt and braces (SprintTriggerSystem seams): raise
@@ -3220,7 +3222,6 @@ static uintptr_t resolveGuiData() {
  * a vector at this+0x258 (element 0x90) and a queue/mutex at this+0x168.
  * GuiData's history vector sits at +0x498, giving offset 0x240 (tunable
  * live via disp_test while verifying). */
-static std::atomic<unsigned> gDispOff{0x240};
 static std::atomic<uint64_t> gLastA2{0};
 static std::atomic<uint64_t> gLastA3Off{0};
 static std::mutex gChatSendMutex;
@@ -3722,10 +3723,10 @@ static void buildChatPopupVerts(const std::vector<std::string> &lines,
                                 std::vector<baritone::render::LineVertex> &fg,
                                 float topY = -0.30f, float x1v = 0.32f,
                                 float bgAlpha = 0.62f, float bottomY = 1e9f,
-                                bool goldFirst = false) {
+                                bool goldFirst = false, float surfAsp = 1.7778f) {
     using LV = baritone::render::LineVertex;
     const float x0 = -0.96f, x1 = x1v;
-    const float lineH = 0.060f, pad = 0.014f;
+    const float lineH = 0.072f, pad = 0.014f;
     float top = (bottomY < 1e8f) ? bottomY + (float)lines.size() * lineH + pad : topY;
     float y1 = top - (float)lines.size() * lineH - pad;
     auto seg = [](std::vector<LV> &v, float ax, float ay, float bx, float by,
@@ -3739,8 +3740,8 @@ static void buildChatPopupVerts(const std::vector<std::string> &lines,
     seg(bg, x0, y1, x1, y1, 0.22f, 0.22f, 0.22f, 0.85f);
     seg(bg, x0, top, x0, y1, 0.22f, 0.22f, 0.22f, 0.85f);
     seg(bg, x1, top, x1, y1, 0.22f, 0.22f, 0.22f, 0.85f);
-    const float rowH = 0.040f / 7.f;  // glyph height 0.040, line 0.060 (1.5x, no overlap)
-    const float colW = 0.0050f;
+    const float rowH = 0.048f / 7.f;  // glyph height 0.048, line 0.072 (1.5x, no overlap)
+    const float colW = 0.008f / (surfAsp > 0.1f ? surfAsp : 1.7778f);  // aspect-corrected glyph advance
     for (size_t li = 0; li < lines.size(); li++) {
         bool gold = goldFirst && li == 0;
         float cr = gold ? 1.f : 0.92f, cg = gold ? 0.85f : 0.92f, cb = gold ? 0.30f : 0.92f;
@@ -3959,6 +3960,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
     }
     // Menu-safety: when nothing is active, do zero GL work so Bedrock's
     // pause/inventory UI renderer can never be disturbed by the overlay.
+    bool chatOpenNow = false;
     {
         bool anyActive;
         {
@@ -3968,6 +3970,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
         }
         {
             std::lock_guard<std::mutex> lk(gChatMutex);
+            chatOpenNow = gChatOpenSnap;
             anyActive = anyActive || (gChatOpenSnap && !gChatSuggSnap.empty());
         }
         {
@@ -4064,7 +4067,7 @@ static int OnSwapBuffers(void *dpy, void *surface) {
         }
     }
     (void)surfW; (void)surfH;
-    if (gOverlayInitTried && gLocalPlayer.load()) {
+    if (!chatOpenNow && gOverlayInitTried && gLocalPlayer.load()) {
         uintptr_t el = 0;
         float eye[3] = {0, 0, 0}, rot[2] = {0, 0};
         bool havePos = ecs_elem(kStateVectorVt, 36, el) && in_maps(el, 36, "r", nullptr);
@@ -4194,7 +4197,8 @@ static int OnSwapBuffers(void *dpy, void *surface) {
                 bt_exc_log("popupdraw", "exec chatOpen=" + std::to_string((int)chatOpen) +
                                        " sugg=" + std::to_string(sugg.size()));
             std::vector<baritone::render::LineVertex> bgv, fgv;
-            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, 0.88f, 0.82f, -0.05f, true);
+            buildChatPopupVerts(sugg, bgv, fgv, -0.30f, -0.02f, 0.82f, -0.80f, true,
+                                surfH > 0 ? (float)surfW / (float)surfH : 1.7778f);
             {
                 static uint64_t dbgN3 = 0;
                 if ((++dbgN3 % 5) == 0) {
@@ -4240,7 +4244,8 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             float fade = age < 7000 ? 1.0f : 1.0f - (float)(age - 7000) / 3000.0f;
             if (fade > 0.05f) {
                 std::vector<baritone::render::LineVertex> bgv, fgv;
-                buildChatPopupVerts(lines, bgv, fgv, -0.30f, -0.12f, 0.72f, -0.18f);
+                buildChatPopupVerts(lines, bgv, fgv, -0.30f, -0.12f, 0.72f, -0.18f, false,
+                                    surfH > 0 ? (float)surfW / (float)surfH : 1.7778f);
                 for (auto &v : bgv) v.a *= fade;
                 for (auto &v : fgv) v.a *= fade;
                 {
@@ -4270,6 +4275,23 @@ static void apply_path_tick() {
     static std::string gNoPathDesc;
     { static uint64_t lastFillMs = 0; uint64_t nf = mono_ms();
       if (nf - lastFillMs >= 10) { lastFillMs = nf; fill_step(); } }
+    {   // Pre-warm unseen chunks ahead of motion (background, throttled
+        // by fill_step's own budget): start a fill when the player nears
+        // the covered-bounds edge and nothing else is running.
+        if (gFillBValid && !gFill.active && !gCalcRunning.load() && !gPendingPath) {
+            uintptr_t lpw2 = gLocalPlayer.load();
+            float pw2[3] = {0, 0, 0};
+            if (lpw2 && in_maps(lpw2 + 0x56c, 12, "r", nullptr))
+                memcpy(pw2, (void *)(lpw2 + 0x56c), 12);
+            int px = (int)floorf(pw2[0]), pz = (int)floorf(pw2[2]);
+            int py = (int)floorf(pw2[1] - 1.62f);
+            if (px < gFillBX0 + 12 || px > gFillBX1 - 12 ||
+                pz < gFillBZ0 + 12 || pz > gFillBZ1 - 12) {
+                fill_start(px - 32, px + 32, py - 16, py + 20, pz - 32, pz + 32);
+                bt_exc_log("fill", "pre-warm ahead of player");
+            }
+        }
+    }
     if (gFillDone && gPendingPath && !gCalcRunning.load()) {
         gPendingPath = false;
         start_calc();
@@ -6475,14 +6497,6 @@ static void handle_command(const std::string &cmd) {
         gReply = bb;
         return;
     }
-    if (cmd.rfind("disp_test ", 0) == 0) {
-        unsigned off2 = 0x240;
-        sscanf(cmd.c_str(), "disp_test %x", &off2);
-        gDispOff.store(off2);
-        chatDisplay(std::string("\xC2\xA7" "d[Baritone]\xC2\xA7" "r disp_test"));
-        gReply = "{\"ok\":true}";
-        return;
-    }
     if (cmd.rfind("chat_send_tick ", 0) == 0) {
         {
             std::lock_guard<std::mutex> lk(gChatSendMutex);
@@ -6490,13 +6504,6 @@ static void handle_command(const std::string &cmd) {
             gChatSendTickPending = true;
         }
         gReply = "{\"ok\":true,\"queued\":true}";
-        return;
-    }
-    if (cmd.rfind("fmt_trace", 0) == 0) {
-        int v = 0;
-        sscanf(cmd.c_str(), "fmt_trace %d", &v);
-        gFmtTrace.store(v != 0);
-        gReply = "{\"ok\":true,\"fmt_trace\":" + std::to_string(v) + "}";
         return;
     }
     if (cmd.rfind("lp_place8 ", 0) == 0) return cmd_lp_place8(cmd);
@@ -7152,6 +7159,7 @@ static void bt_setup() {
         // NOTE: sprint overdrive (axis > 1.0) was tested live and is
         // clamped by the game to walk speed; sprint state itself is
         // driven by the executor magnitude (1.0) through this path.
+        gNativeSprintWant.store(sprint);
         gNativeFwd.store(fwd);
         gNativeStrafe.store(strafe);
         gNativeMove.store(true);
@@ -7235,6 +7243,16 @@ static void bt_setup() {
         return sl >= 0 && select_hotbar_slot(sl);
     };
     h.has_item = [](const std::string &n) { return find_hotbar_slot(n, true) >= 0; };
+    h.has_hotbar_item = [](const std::string &n) {
+        uintptr_t begin = inventory_begin();
+        if (!begin) return false;
+        for (int slot = 0; slot < 9; slot++) {
+            uintptr_t stack = begin + (uintptr_t)slot * 152;
+            if (!in_maps(stack, 0x28, "r", nullptr)) continue;
+            if (stack_item_name(stack) == n) return true;
+        }
+        return false;
+    };
     h.now_ms = []() { return mono_ms(); };
     h.log = [](const std::string &line) {
         FILE *f = fopen("/data/user/0/org.levimc.launcher/files/baritone-src2.log", "a");

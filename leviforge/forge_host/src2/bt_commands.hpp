@@ -680,7 +680,11 @@ private:
     // --- misc host commands ----------------------------------------------
     CommandResult cmdVersion(std::vector<std::string> args, CommandContext &) {
         if (args.size() > 1) return CommandResult::bad("Usage: version");
-        return CommandResult::good("You are running Baritone v26.3-SNAPSHOT (Bedrock C++ core)");
+#ifdef BT_BUILD_TAG
+        return CommandResult::good("You are running Baritone v26.3-SNAPSHOT (Bedrock C++ core) - Baritone Bedrock build #80 (" BT_BUILD_TAG ")");
+#else
+        return CommandResult::good("You are running Baritone v26.3-SNAPSHOT (Bedrock C++ core) - Baritone Bedrock build #80");
+#endif
     }
     CommandResult cmdRepack(std::vector<std::string> args, CommandContext &ctx) {
         if (args.size() > 1) return CommandResult::bad("Usage: repack");

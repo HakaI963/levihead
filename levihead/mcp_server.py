@@ -68,7 +68,8 @@ class McpServer:
         return self.shell.doctor()
 
     def _fix(self, a: dict[str, Any]) -> Any:
-        return self.shell.fix(world=a.get("world"), timeout=int(a.get("timeout", 75)))
+        return self.shell.fix(world=a.get("world"), timeout=int(a.get("timeout", 75)),
+                              width=a.get("width"), height=a.get("height"))
 
     def _logs(self, a: dict[str, Any]) -> Any:
         return self.shell.logs(int(a.get("lines", 80)), a.get("grep"))
@@ -208,8 +209,9 @@ class McpServer:
         return [
             tool("levihead_status", "Current device/game/display/mods/native state."),
             tool("levihead_doctor", "Check root, display, ports, mods, frame, and list issues."),
-            tool("levihead_fix", "Quarantine extra mods, repair display/engine and cold-start a world.",
-                 {"world": s, "timeout": i}),
+            tool("levihead_fix", "Quarantine extra mods, repair display/engine and cold-start a world. "
+                 "Optional width/height resize the virtual display (e.g. 2400x1080 for 20:9 phones).",
+                 {"world": s, "timeout": i, "width": i, "height": i}),
             tool("levihead_logs", "Live logcat plus the native LeviControl hook log, optionally filtered by a regex.",
                  {"lines": i, "grep": s}),
             tool("levihead_root", "Run a command as root on the Android device.",

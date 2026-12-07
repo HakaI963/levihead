@@ -326,6 +326,7 @@ struct Hooks {
     bool (*right_click_block)(int x, int y, int z) = nullptr;
     bool (*select_item)(const std::string &itemName) = nullptr;
     bool (*has_item)(const std::string &itemName) = nullptr;
+    bool (*has_hotbar_item)(const std::string &itemName) = nullptr;
 
     // utility
     uint64_t (*now_ms)() = nullptr;
@@ -395,6 +396,9 @@ inline bool select_item(const std::string &n) {
 }
 inline bool has_item(const std::string &n) {
     return hooks().has_item ? hooks().has_item(n) : false;
+}
+inline bool has_hotbar_item(const std::string &n) {
+    return hooks().has_hotbar_item ? hooks().has_hotbar_item(n) : has_item(n);
 }
 inline bool reachable(int x, int y, int z, float reach) {
     return hooks().reachable ? hooks().reachable(x, y, z, reach) : false;

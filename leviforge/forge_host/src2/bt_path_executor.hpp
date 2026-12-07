@@ -37,7 +37,7 @@ namespace baritone {
 namespace bt {
 
 // Walking ~4.5 b/s, sprinting ~5.6 b/s on Bedrock's joystick axis.
-static constexpr float kJoyWalk = 0.80f;
+static constexpr float kJoyWalk = 1.00f;
 static constexpr float kJoySprint = 1.00f;
 static constexpr float kArrivalRadius = 0.45f;   // strict final arrival (<0.5)
 static constexpr float kNodeRadius = 0.75f;      // intermediate node tolerance
@@ -215,7 +215,8 @@ public:
         if (sprintCarry_ && S.allowSprint &&
             (steps_[idx_].type == MoveType::Traverse ||
              steps_[idx_].type == MoveType::Diagonal ||
-             steps_[idx_].type == MoveType::Ascend))
+             steps_[idx_].type == MoveType::Ascend ||
+             steps_[idx_].type == MoveType::Fall))
             last_.sprint = true;
         sprintCarry_ = last_.sprint;
         mc.breakCellsSeen = lastBreaks_;
@@ -405,7 +406,9 @@ private:
 
     void applyMotion(const ExecutorContext &ctx, const RuntimeSettings &S,
                      BlockPos dest, bool finalStep, float horiz) {
-        // Look-ahead target: blend toward the next node while close to this one.
+        // Pure-pursuit look-ahead: aim at the point 2.2 blocks ahead on
+        // the path polyline (never at the node right under Steve's feet,
+        // which caused 90-180 deg atan2 yaw snaps at every node).
         double tx = dest.x + 0.5, tz = dest.z + 0.5;
         // Final approach (last nodes, same Y): steer straight at the goal
         // center instead of chasing zigzag diagonal nodes, which caused a
@@ -420,21 +423,50 @@ private:
                 tz = steps_.back().pos.z + 0.5;
             }
         }
-        if (!finalApproach && lookaheadWeight > 0.0f && idx_ + 1 < steps_.size() &&
-            steps_.size() - idx_ > 3 && horiz < 1.5f) {
-            BlockPos nxt = steps_[idx_ + 1].pos;
-            tx = tx * (1.0 - lookaheadWeight) + (nxt.x + 0.5) * lookaheadWeight;
-            tz = tz * (1.0 - lookaheadWeight) + (nxt.z + 0.5) * lookaheadWeight;
+        if (!finalApproach) {
+            double remain = 2.2;
+            double px = ctx.ps.x, pz = ctx.ps.z;
+            for (size_t li = idx_; li < steps_.size(); li++) {
+                double nx = steps_[li].pos.x + 0.5, nz = steps_[li].pos.z + 0.5;
+                double segLen = std::hypot(nx - px, nz - pz);
+                if (segLen >= remain && segLen > 1e-6) {
+                    tx = px + (nx - px) * (remain / segLen);
+                    tz = pz + (nz - pz) * (remain / segLen);
+                    break;
+                }
+                remain -= segLen; px = nx; pz = nz; tx = nx; tz = nz;
+            }
         }
         float desiredYaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, tx, ctx.ps.y, tz);
 
-        // Smooth rotation toward the desired heading, but never let a look
-        // swipe cancel the joystick: steering uses the ACTUAL applied yaw.
-        if (last_.hasTarget) host::set_look(last_.targetYaw, last_.targetPitch);
-        else host::set_look(desiredYaw, 0.0f);
+        // Yaw-rate clamp (<=8 deg/tick at 20 Hz AI) unless actively
+        // aiming at a break/place target this tick; steering uses the
+        // ACTUAL applied yaw for the joystick decomposition below.
+        // Snap-aim only for breaking (and Pillar placement): Traverse
+        // bridge ticks keep pure-pursuit travel yaw (host place_block
+        // aims at the cell itself), avoiding node-center yaw whips.
+        bool snapAim = last_.clickLeft ||
+                       (last_.clickRight && steps_[idx_].type == MoveType::Pillar);
+        float lookYaw = desiredYaw;
+        if (!snapAim) {
+            float dyaw = angle_diff(desiredYaw, ctx.ps.yaw);
+            float lim = std::fabs(dyaw) > 50.0f ? 20.0f : 8.0f;
+            if (dyaw > lim) dyaw = lim; else if (dyaw < -lim) dyaw = -lim;
+            lookYaw = ctx.ps.yaw + dyaw;
+        }
+        if (snapAim && last_.hasTarget) host::set_look(last_.targetYaw, last_.targetPitch);
+        else host::set_look(lookYaw, last_.hasTarget ? last_.targetPitch : 0.0f);
 
         float rel = angle_diff(desiredYaw, ctx.ps.yaw) * 3.141592653589793f / 180.0f;
-        float mag = (last_.sprint && S.allowSprint) ? kJoySprint : kJoyWalk;
+        // Sprint gate: only on ground, roughly straight, flat next steps
+        // (no sprint pumping during turns/pauses/climbs).
+        // Java-like: sprint while cruising forward on ground and not
+        // actively breaking/placing this tick (step types included:
+        // Ascend/Fall keep sprint, matching Java allowSprint behavior).
+        bool sprintOk = last_.sprint && S.allowSprint && ctx.ps.onGround &&
+                        std::fabs(angle_diff(desiredYaw, ctx.ps.yaw)) < 60.0f &&
+                        !last_.back && !last_.clickLeft;
+        float mag = sprintOk ? kJoySprint : kJoyWalk;
         if (finalStep && horiz > 0.01f)
             mag *= std::max(0.12f, std::min(1.0f, horiz / 1.2f));
 
@@ -448,7 +480,7 @@ private:
             // keep pushing; Java Baritone re-aims rather than stopping
             fwd = mag; str = 0.0f;
         }
-        host::set_move(fwd, str, last_.sprint && S.allowSprint, last_.sneak);
+        host::set_move(fwd, str, sprintOk, last_.sneak);
 
         // Java Movement.java:110-112 global swim-up (buoyancy / bank exit):
         // while feet/head in water below dest level, HOLD jump continuously.

@@ -116,8 +116,8 @@ public class HeadlessService extends Service {
                     }
                 } catch (Throwable ignored) {}
             }
-            dw = Math.max(640, Math.min(1920, dw));
-            dh = Math.max(360, Math.min(1080, dh));
+            dw = Math.max(640, Math.min(3840, dw));
+            dh = Math.max(360, Math.min(2160, dh));
             dd = Math.max(96, Math.min(320, dd));
             send("{\"action\":\"create\",\"width\":" + dw + ",\"height\":" + dh
                     + ",\"density\":" + dd + ","

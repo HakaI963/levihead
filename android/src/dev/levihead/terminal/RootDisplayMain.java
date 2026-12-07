@@ -292,7 +292,23 @@ public class RootDisplayMain {
                 } else if (now - lastJpegAt > 100) {
                     lastJpegAt = now;
                     Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                    bitmap.copyPixelsFromBuffer(buffer);
+                    int stride0 = plane.getRowStride();
+                    if (stride0 == w * 4) {
+                        bitmap.copyPixelsFromBuffer(buffer);
+                    } else {
+                        // Padded rows (wide displays): pack before copy,
+                        // otherwise copyPixelsFromBuffer shears the image.
+                        java.nio.ByteBuffer packed = java.nio.ByteBuffer.allocate(w * h * 4);
+                        for (int yy = 0; yy < h; yy++) {
+                            buffer.position(yy * stride0);
+                            packed.position(yy * w * 4);
+                            java.nio.ByteBuffer row = buffer.slice();
+                            row.limit(w * 4);
+                            packed.put(row);
+                        }
+                        packed.position(0);
+                        bitmap.copyPixelsFromBuffer(packed);
+                    }
                     writeJpeg(bitmap);
                     bitmap.recycle();
                 }

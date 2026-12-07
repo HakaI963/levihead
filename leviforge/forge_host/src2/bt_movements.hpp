@@ -103,9 +103,13 @@ struct MoveContext {
         return (bi.flags & BF_SOLID) != 0 || n.find("glass") != std::string::npos;
     }
     bool hasThrowaway() const {
+        // Hotbar-scoped: the placer can only use selected hotbar slots.
+        // (Whole-inventory checks caused bridge attempts that always
+        // failed with "no throwaway slot" + repath spam loops.)
         for (const auto &n : settings().acceptableThrowawayItems)
-            if (host::has_item(n)) return true;
-        return host::has_item("minecraft:dirt") || host::has_item("minecraft:cobblestone");
+            if (host::has_hotbar_item(n)) return true;
+        return host::has_hotbar_item("minecraft:dirt") ||
+               host::has_hotbar_item("minecraft:cobblestone");
     }
 };
 

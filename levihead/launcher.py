@@ -603,8 +603,10 @@ class LauncherShell:
                     "display": current_vid,
                     "top_activity": self.device.game_top_activity(current_vid),
                     "native": self.device.native_state()}
-            hud = last["native"].get("hud", "0")
-            scr = last["native"].get("scr", "0")
+            hud = last["native"].get("hud",
+                                      last["native"].get("hud_hits", 0))
+            scr = last["native"].get("scr",
+                                      last["native"].get("tick_hits", 0))
             try:
                 top_ok = "MinecraftActivity" in (last.get("top_activity") or "")
                 ingame = (int(str(hud)) > 0 and int(str(scr)) > 100
@@ -776,11 +778,15 @@ class LauncherShell:
             "worlds": len(self.world_list()),
         }
 
-    def fix(self, world: str | None = None, timeout: int = 75) -> dict[str, Any]:
+    def fix(self, world: str | None = None, timeout: int = 75,
+            width: int | None = None, height: int | None = None) -> dict[str, Any]:
         steps: list[str] = []
         self.enforce_mods(quarantine=True)
         steps.append("mods: only LeviControl enabled; others quarantined")
-        if not self.device.port_open(ENGINE_PORT) or not self.device.virtual_display_id():
+        if width and height:
+            vid = self.device.ensure_headless_display(width, height)
+            steps.append(f"display resized to {width}x{height} (display {vid or '?'})")
+        elif not self.device.port_open(ENGINE_PORT) or not self.device.virtual_display_id():
             self.device.sh("am force-stop dev.levihead.terminal 2>/dev/null")
             self.device.sh("rm -f /data/user/0/dev.levihead.terminal/files/vd_id.txt")
             vid = self.device.ensure_headless_display()

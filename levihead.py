@@ -39,9 +39,21 @@ def main(argv: list[str] | None = None) -> int:
                     help="world name for --mode world-enter/app")
     ap.add_argument("--cmd", action="append", default=[],
                     help="command to run in 'once' mode (repeatable)")
+    ap.add_argument("--size", default=None,
+                    help="virtual display size WxH (e.g. 2400x1080 for 20:9); "
+                         "applied before the selected mode runs")
     args = ap.parse_args(argv)
 
     shell = LauncherShell(args.root)
+    if args.size:
+        try:
+            w_s, h_s = args.size.lower().split("x", 1)
+            vid = shell.device.ensure_headless_display(int(w_s), int(h_s))
+            print(json.dumps({"ok": bool(vid), "display": vid,
+                              "size": args.size}))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"bad --size: {exc}"}))
+            return 1
     if args.mode == "mcp":
         from levihead.mcp_server import main as mcp_main
         return mcp_main()
