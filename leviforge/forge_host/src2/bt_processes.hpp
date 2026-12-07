@@ -171,6 +171,100 @@ public:
 // MineProcess -- vein mining, exposed filtering, hazard avoidance, best tool,
 // branch mining. Java MineProcess.java:117-485.
 // ===========================================================================
+inline bool mineEndsWith(const std::string &s, const std::string &suf) {
+    return s.size() >= suf.size() &&
+           s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+inline bool mineKnownBlock(const std::string &b) {
+    static const char *kBasics[] = {
+        "grass_block","dirt","coarse_dirt","podzol","mycelium","farmland","grass",
+        "stone","cobblestone","mossy_cobblestone","deepslate","cobbled_deepslate",
+        "granite","diorite","andesite","sand","red_sand","gravel","clay","sandstone",
+        "red_sandstone","obsidian","bedrock","netherrack","soul_sand","soul_soil",
+        "glowstone","ice","packed_ice","blue_ice","snow_block","snow","moss_block",
+        "end_stone","purpur_block","quartz_block","prismarine","dark_prismarine",
+        "bamboo_block","bamboo","sugar_cane","cactus","pumpkin","melon","hay_block",
+        "brick","bricks","nether_bricks","red_nether_bricks","stone_bricks",
+        "mossy_stone_bricks","cracked_stone_bricks","chiseled_stone_bricks",
+        "terracotta","ancient_debris","diamond_ore","deepslate_diamond_ore",
+        "emerald_ore","deepslate_emerald_ore","nether_gold_ore","nether_quartz_ore",
+        "glass","white_wool","wool","oak_leaves","birch_leaves","spruce_leaves",
+        "jungle_leaves","acacia_leaves","dark_oak_leaves","mangrove_leaves",
+        "cherry_leaves","azalea_leaves","crimson_stem","warped_stem",
+        "crimson_hyphae","warped_hyphae","vine","ladder","torch",
+    };
+    for (const char *k : kBasics) if (b == k) return true;
+    static const char *kWoods[] = {"oak","birch","spruce","jungle","acacia","dark_oak","mangrove","cherry","pale_oak","bamboo","crimson","warped"};
+    for (const char *w : kWoods) {
+        std::string p(w);
+        if (b == p + "_log" || b == p + "_wood" || b == p + "_planks" ||
+            b == p + "_leaves" || b == p + "_sign" || b == p + "_hyphae")
+            return true;
+    }
+    static const char *kOres[] = {"coal","iron","gold","diamond","emerald","lapis","redstone","copper","quartz"};
+    for (const char *o : kOres) {
+        std::string p(o);
+        if (b == p + "_ore" || b == "deepslate_" + p + "_ore" || b == "nether_" + p + "_ore")
+            return true;
+    }
+    return false;
+}
+inline std::string mineNormalizeToken(const std::string &tok, bool &ok) {
+    ok = true;
+    std::string b = tok;
+    if (b.rfind("minecraft:", 0) == 0) b = b.substr(10);
+    if (b == "log" || b == "logs") return "*_log";
+    if (b == "ore" || b == "ores") return "*_ore";
+    if (b == "planks") return "*_planks";
+    if (b == "leaves") return "*_leaves";
+    if (mineKnownBlock(b)) return b;
+    if (b.size() > 1 && b.back() == 's') {
+        std::string s1 = b.substr(0, b.size() - 1);
+        if (mineKnownBlock(s1)) return s1;
+        if (b.size() > 2 && b[b.size() - 2] == 'e') {
+            std::string s2 = b.substr(0, b.size() - 2);
+            if (mineKnownBlock(s2)) return s2;
+        }
+    }
+    ok = false;
+    return b;
+}
+inline std::string mineSuggestBlock(const std::string &tok) {
+    std::string b = tok;
+    if (b.rfind("minecraft:", 0) == 0) b = b.substr(10);
+    static const char *kCand[] = {
+        "grass_block","dirt","stone","sand","gravel","clay","oak_log","birch_log",
+        "spruce_log","jungle_log","acacia_log","dark_oak_log","mangrove_log",
+        "cherry_log","coal_ore","iron_ore","gold_ore","diamond_ore","emerald_ore",
+        "lapis_ore","redstone_ore","copper_ore","oak_planks","birch_planks",
+        "spruce_planks","obsidian","bedrock","glowstone","netherrack","deepslate",
+        "cobblestone","oak_leaves","diamond","emerald","iron_ingot","gold_ingot",
+    };
+    auto lev = [](const std::string &a, const std::string &c) {
+        std::vector<int> prev(c.size() + 1), cur(c.size() + 1);
+        for (size_t j = 0; j <= c.size(); j++) prev[j] = (int)j;
+        for (size_t i = 1; i <= a.size(); i++) {
+            cur[0] = (int)i;
+            for (size_t j = 1; j <= c.size(); j++) {
+                int cost = a[i - 1] == c[j - 1] ? 0 : 1;
+                int m = prev[j] + 1;
+                if (cur[j - 1] + 1 < m) m = cur[j - 1] + 1;
+                if (prev[j - 1] + cost < m) m = prev[j - 1] + cost;
+                cur[j] = m;
+            }
+            prev.swap(cur);
+        }
+        return prev[c.size()];
+    };
+    std::string best;
+    int bestD = 1000000;
+    for (const char *cand : kCand) {
+        int d = lev(b, cand);
+        if (d < bestD) { bestD = d; best = cand; }
+    }
+    return bestD <= 3 ? best : std::string();
+}
+
 class MineProcess final : public IProcess {
     std::string targets_;                 // comma-separated block names
     int quantity_ = 0;
@@ -187,7 +281,12 @@ class MineProcess final : public IProcess {
         while (true) {
             size_t p = targets_.find(',', start);
             std::string t = targets_.substr(start, p == std::string::npos ? p : p - start);
-            if (!t.empty() && (n == t || n.find(t + ":") == 0 || n.find(":" + t) != std::string::npos))
+            if (!t.empty() && t[0] == '*') {
+                std::string suf = t.substr(1);
+                if (n.size() >= suf.size() &&
+                    n.compare(n.size() - suf.size(), suf.size(), suf) == 0)
+                    return true;
+            } else if (!t.empty() && (n == t || n.find(t + ":") == 0 || n.find(":" + t) != std::string::npos))
                 return true;
             if (p == std::string::npos) break;
             start = p + 1;
@@ -195,19 +294,22 @@ class MineProcess final : public IProcess {
         return false;
     }
     bool reachableTargetMine() const {
-        // Java MineProcess.java:223-249: nearest target in this column at/above
-        // feet, not air -> pause + break when reachable.
+        // Java MineProcess.java:223-249: nearest (distSqr) target in this
+        // column at/above feet cell, requires onGround + !avoidBreaking.
+        if (!lastCtxPs_.onGround) return false;
         BlockPos fp = lastCtxPs_.feet();
         const RuntimeSettings &S = lastS_;
-        std::vector<BlockPos> cands;
-        for (auto p : locations_)
-            if (p.x == fp.x && p.z == fp.z && p.y >= fp.y - 1 &&
-                !is_air_name(host::block_name(p.x, p.y, p.z))) cands.push_back(p);
-        if (cands.empty()) return false;
-        auto it = std::min_element(cands.begin(), cands.end(), [&](const BlockPos &a, const BlockPos &b) {
-            return a.y < b.y;
-        });
-        return host::reachable(it->x, it->y, it->z, 4.5f);
+        bool found = false;
+        double best = 1e308;
+        BlockPos bestP{0, 0, 0};
+        for (auto p : locations_) {
+            if (p.x != fp.x || p.z != fp.z || p.y < fp.y) continue;
+            if (is_air_name(host::block_name(p.x, p.y, p.z))) continue;
+            double d = hostDistSq(lastCtxPs_, p);
+            if (d < best) { best = d; bestP = p; found = true; }
+        }
+        if (!found) return false;
+        return host::reachable(bestP.x, bestP.y, bestP.z, 4.5f);
     }
     void refresh(const ProcessContext &ctx) {
         const RuntimeSettings &S = ctx.s();
@@ -218,7 +320,7 @@ class MineProcess final : public IProcess {
             // Snapshot names are fully qualified ("minecraft:grass_block");
             // normalize prefix-less targets so the host scan can match.
             std::string nm = targets_.substr(start, p == std::string::npos ? p : p - start);
-            if (nm.find(':') == std::string::npos) nm = "minecraft:" + nm;
+            if (!nm.empty() && nm[0] != '*' && nm.find(':') == std::string::npos) nm = "minecraft:" + nm;
             names.push_back(nm);
             if (p == std::string::npos) break;
             start = p + 1;
@@ -241,7 +343,7 @@ class MineProcess final : public IProcess {
                     for (int dy = -d; dy <= d && !exposed; dy++)
                         for (int dz = -d; dz <= d && !exposed; dz++)
                             if (std::abs(dx) + std::abs(dy) + std::abs(dz) <= d &&
-                                is_air_name(host::block_name(sc.pos.x + dx, y + dy, sc.pos.z + dz)))
+                                is_standable_name(host::block_name(sc.pos.x + dx, y + dy, sc.pos.z + dz)))
                                 exposed = true;
                 if (!exposed) continue;
             }
@@ -250,6 +352,7 @@ class MineProcess final : public IProcess {
             if (up == "minecraft:bedrock" &&
                 host::block_name(sc.pos.x, y - 1, sc.pos.z) == "minecraft:bedrock") continue;
             if (in_list(S.blocksToDisallowBreaking, sc.name)) continue;
+            if (avoidBreakingAt(sc.pos.x, y, sc.pos.z, S)) continue;
             filtered.push_back(sc);
         }
         std::stable_sort(filtered.begin(), filtered.end(), [&](const Scanned &a, const Scanned &b) {
@@ -269,8 +372,10 @@ class MineProcess final : public IProcess {
         }
     }
     static double hostDistSq(const PlayerState &p, const BlockPos &b) {
-        double dx = p.x - (b.x + 0.5), dz = p.z - (b.z + 0.5);
-        return dx * dx + dz * dz;
+        BlockPos fp = p.feet();
+        double dx = (fp.x + 0.5) - (b.x + 0.5), dy = (fp.y + 0.5) - (b.y + 0.5),
+               dz = (fp.z + 0.5) - (b.z + 0.5);
+        return dx * dx + dy * dy + dz * dz;
     }
     PlayerState lastCtxPs_;
     RuntimeSettings lastS_;
@@ -314,6 +419,31 @@ public:
             for (; i < args.size(); i++) { host::log("[minecmd] append i=" + std::to_string(i)); blocks += (i > 1 ? "," : "") + args[i]; }
         host::log("[minecmd] after parse blocks=" + blocks);
         if (blocks.empty()) { reply = "Usage: mine <block> [quantity]"; return true; }
+        {
+            // Normalize aliases/tags/plurals; clean error for unknown blocks.
+            std::vector<std::string> toks;
+            size_t st2 = 0;
+            while (true) {
+                size_t p2 = blocks.find(',', st2);
+                toks.push_back(blocks.substr(st2, p2 == std::string::npos ? p2 : p2 - st2));
+                if (p2 == std::string::npos) break;
+                st2 = p2 + 1;
+            }
+            std::string joined;
+            for (auto &tk : toks) {
+                bool okN = true;
+                std::string norm = mineNormalizeToken(tk, okN);
+                if (!okN) {
+                    std::string sug = mineSuggestBlock(tk);
+                    reply = "Unknown block: " + tk +
+                            (sug.empty() ? std::string(".") : ". Did you mean " + sug + "?");
+                    return true;
+                }
+                if (!joined.empty()) joined += ",";
+                joined += norm;
+            }
+            blocks = joined;
+        }
         targets_ = blocks; quantity_ = qty;
         locations_.clear(); blacklist_.clear(); dropped_.clear(); loiter_.clear();
         tickCounter_ = 0; originSet_ = false; goals_.reset();
@@ -363,19 +493,26 @@ public:
         long interval = S.mineGoalUpdateInterval * 33;  // host tick ~= 660 Hz vs Java 20 Hz
         if (interval != 0 && (tickCounter_++ % interval) == 0) refresh(ctx);
 
-        // direct break (:223-249)
+        // direct break (:223-249): onGround gate, nearest by distSqr,
+        // aim-locked break via host (tool select + GameMode + guards).
         ctx.clear();
-        if (reachableTargetMine()) {
+        if (ctx.ps.onGround && reachableTargetMine()) {
             BlockPos fp = ctx.ps.feet();
+            bool found = false;
+            double best = 1e308;
+            BlockPos bestP{0, 0, 0};
             for (auto p : locations_) {
-                if (p.x != fp.x || p.z != fp.z || p.y < fp.y - 1) continue;
+                if (p.x != fp.x || p.z != fp.z || p.y < fp.y) continue;
                 if (is_air_name(host::block_name(p.x, p.y, p.z))) continue;
                 if (!host::reachable(p.x, p.y, p.z, 4.5f)) continue;
-                float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, p.x + 0.5, ctx.ps.y, p.z + 0.5);
-                float pit = pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, p.x + 0.5, p.y + 0.5, p.z + 0.5);
+                double d = hostDistSq(ctx.ps, p);
+                if (d < best) { best = d; bestP = p; found = true; }
+            }
+            if (found && !avoidBreakingAt(bestP.x, bestP.y, bestP.z, S)) {
+                float yaw = yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, ctx.ps.y, bestP.z + 0.5);
+                float pit = pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z, bestP.x + 0.5, bestP.y + 0.5, bestP.z + 0.5);
                 host::set_look(yaw, pit);
-                if (++clickAttempts_ > 2 || host::reachable(p.x, p.y, p.z, 4.4f))
-                    host::break_block(p.x, p.y, p.z);
+                host::break_block(bestP.x, bestP.y, bestP.z);
                 return PathingCommand(nullptr, PCType::REQUEST_PAUSE);
             }
         }
@@ -383,9 +520,7 @@ public:
         std::vector<const Goal *> gs;
         for (auto p : locations_) {
             std::string up = host::block_name(p.x, p.y + 1, p.z);
-            bool fallingUp = up.find("sand") != std::string::npos ||
-                             up.find("gravel") != std::string::npos ||
-                             up.find("anvil") != std::string::npos;
+            bool fallingUp = is_falling_name(up);
             if (!S.forceInternalMining) {
                 gs.push_back(fallingUp ? (const Goal *)new GoalTwoBlocks(p.x, p.y, p.z)
                                        : (const Goal *)new GoalThreeBlocks(p.x, p.y, p.z));
@@ -501,7 +636,11 @@ public:
         if (args.empty() || args[0] != "farm") return false;
         radius_ = 0;
         if (args.size() > 1) {
-            try { radius_ = std::stoi(args[1]); } catch (...) { radius_ = 0; }
+            {
+                char *e7 = nullptr;
+                long v7 = std::strtol(args[1].c_str(), &e7, 10);
+                radius_ = (e7 != args[1].c_str()) ? (int)v7 : 0;
+            }
             if (radius_ < 0) radius_ = 0;
         }
         origin_ = ctx.ps.feet();
@@ -726,8 +865,11 @@ public:
         if (args[0] == "explore") {
             origin_ = ctx.ps.feet();
             if (args.size() >= 3) {
-                try { origin_ = BlockPos{std::stoi(args[1]), 0, std::stoi(args[2])}; }
-                catch (...) {}
+                char *e8 = nullptr, *e9 = nullptr;
+                long v8 = std::strtol(args[1].c_str(), &e8, 10);
+                long v9 = std::strtol(args[2].c_str(), &e9, 10);
+                if (e8 != args[1].c_str() && e9 != args[2].c_str())
+                    origin_ = BlockPos{(int)v8, 0, (int)v9};
             }
             active_ = true; distance_ = 0;
             reply = "Exploring from " + std::to_string(origin_.x) + "," + std::to_string(origin_.z);
@@ -757,7 +899,11 @@ public:
                     if (k < text.size() && (text[k] == '-' || text[k] == '+')) k++;
                     while (k < text.size() && std::isdigit((unsigned char)text[k])) k++;
                     int v = 0;
-                    try { v = std::stoi(text.substr(j, k - j)); } catch (...) { v = 0; }
+                    {
+                        char *e10 = nullptr;
+                        long v10 = std::strtol(text.c_str() + j, &e10, 10);
+                        v = (e10 && e10 <= text.c_str() + k) ? (int)v10 : 0;
+                    }
                     if (key == 'x') { cx = v; haveX = true; }
                     else if (haveX) { jsonChunks_.insert(ChunkPosPack(cx, v)); haveX = false; }
                     i = k;

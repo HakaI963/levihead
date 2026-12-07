@@ -74,10 +74,16 @@ public:
             Waypoint w;
             w.tag = f0[0];
             w.name = f0[1];
-            try {
-                w.pos = BlockPos{std::stoi(f0[2]), std::stoi(f0[3]), std::stoi(f0[4])};
+            {
+                char *ea = nullptr, *eb = nullptr, *ec = nullptr;
+                long va = std::strtol(f0[2].c_str(), &ea, 10);
+                long vb = std::strtol(f0[3].c_str(), &eb, 10);
+                long vc = std::strtol(f0[4].c_str(), &ec, 10);
+                if (ea == f0[2].c_str() || eb == f0[3].c_str() || ec == f0[4].c_str())
+                    continue;
+                w.pos = BlockPos{(int)va, (int)vb, (int)vc};
                 w.createdMs = f0.size() > 5 ? (uint64_t)std::strtoull(f0[5].c_str(), nullptr, 10) : 0;
-            } catch (...) { continue; }
+            }
             waypoints_.push_back(std::move(w));
         }
         std::fclose(f);

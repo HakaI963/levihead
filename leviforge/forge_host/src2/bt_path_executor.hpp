@@ -281,6 +281,7 @@ private:
             host::set_look(yaw, pit);
             uint64_t interval = (uint64_t)std::max(1L, S.blockBreakSpeed) * 50ULL;
             if (now - lastBreakMs_ >= interval) {
+                if (avoidBreakingAt(p.x, p.y, p.z, S)) continue;
                 host::break_block(p.x, p.y, p.z);
                 lastBreakMs_ = now;
                 ++breakAttempts_;
@@ -373,6 +374,16 @@ private:
         }
         host::set_move(fwd, str, last_.sprint && S.allowSprint, last_.sneak);
 
+        // Java Movement.java:110-112 global swim-up (buoyancy / bank exit):
+        // while feet/head in water below dest level, HOLD jump continuously.
+        {
+            BlockPos fp2 = ctx.ps.feet();
+            bool inWaterNow = ctx.ps.inWater ||
+                is_water_name(host::block_name(fp2.x, fp2.y, fp2.z)) ||
+                is_water_name(host::block_name(fp2.x, fp2.y + 1, fp2.z));
+            bool swimUp = inWaterNow && ctx.ps.feetY() < (double)dest.y + 0.6;
+            host::hold_jump(swimUp || (last_.jump && inWaterNow));
+        }
         if (last_.jump && ctx.ps.onGround &&
             ctx.nowMs - lastJumpMs_ > 250) {
             host::pulse_jump(0.42f, 150);
@@ -393,6 +404,7 @@ private:
         for (int h = 0; h <= 2; h++) {
             std::string n = host::block_name(ax, fp.y + h, az);
             if (!needs_break(n, S)) continue;
+            if (avoidBreakingAt(ax, fp.y + h, az, S)) continue;
             host::set_look(yaw_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,
                                   ax + 0.5, ctx.ps.y, az + 0.5),
                            pitch_to(ctx.ps.x, ctx.ps.y, ctx.ps.z,

@@ -49,8 +49,8 @@ struct SettingsRegistry {
     }
     static Value parseVal(const std::string &kind, const std::string &s) {
         if (kind == "bool") return Value(s == "true" || s == "1");
-        if (kind == "long") { try { return Value(std::stol(s)); } catch (...) { return Value(0L); } }
-        if (kind == "double") { try { return Value(std::stod(s)); } catch (...) { return Value(0.0); } }
+        if (kind == "long") { char *e1 = nullptr; long v1 = std::strtol(s.c_str(), &e1, 10); return Value(e1 != s.c_str() ? v1 : 0L); }
+        if (kind == "double") { char *e2 = nullptr; double v2 = std::strtod(s.c_str(), &e2); return Value(e2 != s.c_str() ? v2 : 0.0); }
         if (kind == "blocks" || kind == "items" || kind == "strings") return Value(splitList(s));
         return Value(s);
     }
@@ -91,8 +91,11 @@ struct SettingsRegistry {
         Entry copy = e;
         if (valStr(copy) == e.defStr) return false;
         if (e.kind == "double") {
-            try { return std::fabs(std::get<double>(e.value) - std::stod(e.defStr)) >= 1e-12; }
-            catch (...) { return true; }
+            const char *ds = e.defStr.c_str();
+            char *ee = nullptr;
+            double dv = std::strtod(ds, &ee);
+            if (ee == ds) return true;
+            return std::fabs(std::get<double>(e.value) - dv) >= 1e-12;
         }
         return true;
     }

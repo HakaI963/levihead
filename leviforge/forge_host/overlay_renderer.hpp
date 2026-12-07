@@ -437,6 +437,35 @@ void main() {
         saved.restore(gl_);
     }
 
+    /** Draw caller-built line vertices in NDC space (identity view-proj). */
+    void renderCustomVerts(const std::vector<LineVertex> &verts, float lineWidth = 3.f) {
+        if (!ready_ || verts.empty()) return;
+        GlState saved;
+        saved.save(gl_);
+        gl_.UseProgram(program_);
+        gl_.BindBuffer(gl::GL_ARRAY_BUFFER, vbo_);
+        gl_.EnableVertexAttribArray(0);
+        gl_.EnableVertexAttribArray(1);
+        gl_.VertexAttribPointer(0, 3, gl::GL_FLOAT, gl::GL_FALSE,
+                               static_cast<gl::GLsizei>(sizeof(LineVertex)),
+                               reinterpret_cast<const void *>(offsetof(LineVertex, x)));
+        gl_.VertexAttribPointer(1, 4, gl::GL_FLOAT, gl::GL_FALSE,
+                               static_cast<gl::GLsizei>(sizeof(LineVertex)),
+                               reinterpret_cast<const void *>(offsetof(LineVertex, r)));
+        static const float kIdentity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        gl_.UniformMatrix4fv(uniformViewProj_, 1, gl::GL_FALSE, kIdentity);
+        gl_.Disable(gl::GL_SCISSOR_TEST);
+        gl_.Disable(gl::GL_CULL_FACE);
+        gl_.Disable(gl::GL_TEXTURE_2D);
+        gl_.Enable(gl::GL_BLEND);
+        gl_.BlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+        gl_.Disable(gl::GL_DEPTH_TEST);
+        gl_.DepthMask(gl::GL_FALSE);
+        if (lineWidth > 0.f) gl_.LineWidth(lineWidth);
+        draw(verts);
+        saved.restore(gl_);
+    }
+
     /** Number of line vertices queued by the last renderFrame() call. */
     std::size_t lastVertexCount() const { return lastVertexCount_; }
 
@@ -563,7 +592,7 @@ private:
             const bool first = i == 0;
             const Color c = first ? s.nextSegmentColor : s.pathColor;
             pushLine(a, b, c, s.pathDepthTest);
-            if (s.duplicateOnTop && s.pathDepthTest) pushLine(a, b, c, false);
+            if (s.duplicateOnTop && s.pathDepthTest) { Color co = c; co.a = co.a < 0.22f ? co.a : 0.22f; pushLine(a, b, co, false); }
         }
     }
 
@@ -585,8 +614,7 @@ private:
         };
         for (const auto &e : kEdges) {
             pushLine(corners[e[0]], corners[e[1]], c, depthTest);
-            if (s.duplicateOnTop && depthTest)
-                pushLine(corners[e[0]], corners[e[1]], c, false);
+            if (s.duplicateOnTop && depthTest) { Color co = c; co.a = co.a < 0.22f ? co.a : 0.22f; pushLine(corners[e[0]], corners[e[1]], co, false); }
         }
     }
 

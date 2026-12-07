@@ -287,7 +287,11 @@ private:
         if (!num.empty() && (num.back() == 'k' || num.back() == 'K')) { scale = 1000.0; num.pop_back(); }
         else if (!num.empty() && (num.back() == 'm' || num.back() == 'M')) { scale = 1e6; num.pop_back(); }
         double v = 0;
-        try { v = std::stod(num); } catch (...) { return false; }
+        {
+            char *e5 = nullptr;
+            v = std::strtod(num.c_str(), &e5);
+            if (e5 == num.c_str()) return false;
+        }
         out = (rel ? base : 0.0) + v * scale;
         return true;
     }
@@ -330,7 +334,14 @@ private:
         return std::unique_ptr<Goal>(new GoalBlock(base.x, base.y, base.z));
     }
     static std::string normalizeBlock(const std::string &b) {
-        return b.find(':') == std::string::npos ? "minecraft:" + b : b;
+        std::string s = b.find(':') == std::string::npos ? "minecraft:" + b : b;
+        std::string bare = s.substr(10);
+        static const char *kNoStrip[] = {"glass", "grass", "leaves", "snow", "moss", "cactus"};
+        bool exempt = false;
+        for (auto *e : kNoStrip) if (bare == e) exempt = true;
+        if (!exempt && bare.size() > 3 && bare.back() == 's')
+            s = "minecraft:" + bare.substr(0, bare.size() - 1);
+        return s;
     }
     static bool processCommand(ProcessManager &pm, const std::vector<std::string> &args,
                                ProcessContext &pc, std::string &reply) {
@@ -568,7 +579,11 @@ private:
     CommandResult cmdThisWay(std::vector<std::string> args, CommandContext &ctx) {
         if (args.size() != 2) return CommandResult::bad("Usage: thisway <distance>");
         double dist = 0;
-        try { dist = std::stod(args[1]); } catch (...) { return CommandResult::bad("Invalid distance"); }
+        {
+            char *e6 = nullptr;
+            dist = std::strtod(args[1].c_str(), &e6);
+            if (e6 == args[1].c_str()) return CommandResult::bad("Invalid distance");
+        }
         double rad = ctx.ps().yaw * 3.141592653589793 / 180.0;
         int tx = (int)std::floor(ctx.ps().x - std::sin(rad) * dist);
         int tz = (int)std::floor(ctx.ps().z + std::cos(rad) * dist);

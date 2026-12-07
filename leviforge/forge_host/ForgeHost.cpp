@@ -1057,7 +1057,7 @@ static std::string hashed_name(uintptr_t hs) {
     if (!gBase || !in_maps(hs, 8, "r", nullptr)) return "";
     using HashGetStr = void *(*)(void *);
     void *sp = ((HashGetStr)(gBase + 0x134ef5bc))((void *)hs);
-    if (!sp || !in_maps((uintptr_t)sp, 1, "r", nullptr)) return "";
+    if (!sp || !in_maps((uintptr_t)sp, 24, "r", nullptr)) return "";
     const unsigned char *b = (const unsigned char *)sp;
     if (b[0] & 1) {
         const char *q = nullptr; size_t n = 0;
@@ -1441,6 +1441,21 @@ static void read_pos(char *out, size_t n) {
     float p[3] = {0,0,0};
     if (lp && in_maps(lp + 0x56c, 12, "r", nullptr)) memcpy(p, (void *)(lp + 0x56c), 12);
     snprintf(out, n, "[%.3f,%.3f,%.3f]", p[0], p[1], p[2]);
+}
+
+/* Sprint-bit sweep support: apply_native_tick ORs gSprintMask into the
+ * MoveInputComponent byte at gSprintOff every tick while moving. */
+static std::atomic<unsigned> gSprintOff{0x10};
+static std::atomic<unsigned> gSprintMask{0};
+
+static void cmd_lp_sprint(const std::string &cmd) {
+    unsigned off = 0x10, mask = 0;
+    sscanf(cmd.c_str(), "lp_sprint %u %u", &off, &mask);
+    gSprintOff.store(off);
+    gSprintMask.store(mask);
+    char b[160];
+    snprintf(b, sizeof(b), "{\"ok\":true,\"sprint_off\":%u,\"sprint_mask\":%u}", off, mask);
+    gReply = b;
 }
 
 static void cmd_lp_move_start(const std::string &cmd) {
@@ -1919,7 +1934,6 @@ static void start_calc() {
     gCalcRunning.store(true);
     gCalcDone.store(false);
     gCalcThread = std::thread([copy, start, spec, view, gen]() mutable {
-      try {
         setpriority(PRIO_PROCESS, 0, 10); // never starve the 60 FPS game thread
         auto goal = makeGoal(spec);
         baritone::CalcContext ctx;
@@ -1939,17 +1953,6 @@ static void start_calc() {
             if (gen == gCalcGen.load()) { gCalcResult = std::move(r); gCalcDone.store(true); }
         }
         gCalcRunning.store(false);
-      } catch (const std::exception &e) {
-        bt_exc_log("calc", e.what());
-        std::lock_guard<std::mutex> lk(gCalcMutex);
-        if (gen == gCalcGen.load()) { gCalcResult = baritone::PathResult{}; gCalcDone.store(true); }
-        gCalcRunning.store(false);
-      } catch (...) {
-        bt_exc_log("calc", "unknown exception");
-        std::lock_guard<std::mutex> lk(gCalcMutex);
-        if (gen == gCalcGen.load()) { gCalcResult = baritone::PathResult{}; gCalcDone.store(true); }
-        gCalcRunning.store(false);
-      }
     });
 }
 
@@ -2045,6 +2048,79 @@ static void apply_native_tick() {
             bool jb = gNativeJump.load() && mono_ms() < gNativeJumpUntilMs.load();
             if (jb) *fl |= (unsigned char)gNativeJumpVal.load();
             else *fl &= (unsigned char)~(0x80 | 0x01);
+            {
+                // Real sprint trigger (SprintTriggerSystem doIntentTick):
+                // MI word0 bit8 is copied to MI+0x60 bit1 by the input
+                // writer; the intent system reads +0x60 bit1 directly.
+                if (gNativeFwd.load() > 0.5f && gSettings.getBool("allowSprint", true)) {
+                    *(unsigned char *)(el + 1) |= 0x01;    // word0 bit8
+                    *(unsigned char *)(el + 0x60) |= 0x02; // +0x60 bit1
+                    // Belt and braces (SprintTriggerSystem seams): raise
+                    // START-sprint PlayerAction bit9 (consumed by
+                    // doActionTick to set ActorDataFlag bit3) and set the
+                    // sprinting flag bit3 directly.
+                    uintptr_t pa = 0;
+                    if (ecs_elem(0x139f9e20, 328, pa) && in_maps(pa, 8, "rw", nullptr))
+                        *(uint64_t *)pa |= 0x200ULL;
+                    // PlayerInputRequest+9 = sprint request (read by the
+                    // speed computation); intent recomputes it from MI
+                    // bit1 && mode==2, so hold it explicitly while driving.
+                    uintptr_t pir = 0;
+                    if (ecs_elem(0x1384d120, 40, pir) && in_maps(pir + 9, 1, "rw", nullptr))
+                        *(unsigned char *)(pir + 9) = 1;
+                    // Intent gates PIR+9 on PlayerInputMode==2 (keyboard/
+                    // mouse style); executor drives MI directly, so hold
+                    // mode 2 while sprint-driving or intent clears it.
+                    uintptr_t pim = 0;
+                    if (ecs_elem(0x139fa160, 8, pim) && in_maps(pim, 4, "rw", nullptr))
+                        *(uint32_t *)pim = 2;
+                    // MovementSpeedComponent {walk@+0, sprint@+8} floats:
+                    // MobTravel recomputes from attributes each tick and
+                    // leaves sprint==walk in touch mode; hold 0.13 directly.
+                    uintptr_t ms = 0;
+                    if (ecs_elem(0x13ac5480, 16, ms) && in_maps(ms, 16, "rw", nullptr)) {
+                        *(float *)(ms + 0) = 0.13f;
+                        *(float *)(ms + 8) = 0.13f;
+                    }
+                    // Hold sprint ground speed directly: write StateVector
+                    // horizontal velocity at sprint magnitude (0.28/tick =
+                    // 5.6 b/s) along body yaw while driving forward on land.
+                    // (Speed-component writes alone did not engage: the
+                    // integrator recomputes from attributes each tick.)
+                    {
+                        uintptr_t lpv = gLocalPlayer.load();
+                        if (lpv && in_maps(lpv + 0x56c, 12, "r", nullptr)) {
+                            float pp[3];
+                            memcpy(pp, (void *)(lpv + 0x56c), 12);
+                            int fx = (int)floorf(pp[0]), fy = (int)floorf(pp[1] - 1.62f),
+                                fz = (int)floorf(pp[2]);
+                            uintptr_t bsv = resolve_block_source();
+                            uintptr_t bbv = 0;
+                            std::string fn1 = bsv ? block_name_at(bsv, fx, fy, fz, &bbv) : std::string();
+                            std::string fn2 = bsv ? block_name_at(bsv, fx, fy + 1, fz, &bbv) : std::string();
+                            bool inWater = fn1 == "minecraft:water" || fn2 == "minecraft:water";
+                            if (!inWater) {
+                                uintptr_t rel = 0;
+                                if (ecs_elem(kActorRotVt, 16, rel) && in_maps(rel, 16, "r", nullptr)) {
+                                    float rv[4];
+                                    memcpy(rv, (void *)rel, 16);
+                                    float yawr = rv[1] * 0.0174532925f;
+                                    uintptr_t sv2 = 0;
+                                    if (ecs_elem(kStateVectorVt, 36, sv2) &&
+                                        in_maps(sv2 + 24, 12, "rw", nullptr)) {
+                                        float *vp = (float *)(sv2 + 24);
+                                        vp[0] = -sinf(yawr) * 0.28f;
+                                        vp[2] = cosf(yawr) * 0.28f;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                unsigned sm = gSprintMask.load();
+                if (sm)
+                    *(unsigned char *)(el + gSprintOff.load()) |= (unsigned char)sm;
+            }
         }
     }
     if (gVelActive.load() && mono_ms() < gVelUntilMs.load()) {
@@ -2140,7 +2216,30 @@ static void select_best_tool_for(const std::string &blockName);
 static bool break_block_at(int x, int y, int z, int face) {
     {
         uintptr_t bs2 = resolve_block_source();
-        if (bs2) { uintptr_t bb = 0; select_best_tool_for(block_name_at(bs2, x, y, z, &bb)); }
+        if (bs2) {
+            uintptr_t bb = 0;
+            std::string nm = block_name_at(bs2, x, y, z, &bb);
+            // HARD guard: never call GameMode for air/fluids/unbreakables.
+            if (baritone::bt::nameNeverBreak(nm)) {
+                char lb[256];
+                snprintf(lb, sizeof(lb), "break_skipped_fluid %s at %d %d %d", nm.c_str(), x, y, z);
+                bt_exc_log("break", lb);
+                return false;
+            }
+            {
+                baritone::bt::RuntimeSettings rs;
+                rs.avoidUpdatingFallingBlocks = gSettings.getBool("avoidUpdatingFallingBlocks", true);
+                rs.strictLiquidCheck = gSettings.getBool("strictLiquidCheck", false);
+                rs.blocksToDisallowBreaking = gSettings.getList("blocksToDisallowBreaking");
+                if (baritone::bt::avoidBreakingAt(x, y, z, rs)) {
+                    char lb[256];
+                    snprintf(lb, sizeof(lb), "break_skipped_avoid %s at %d %d %d", nm.c_str(), x, y, z);
+                    bt_exc_log("break", lb);
+                    return false;
+                }
+            }
+            select_best_tool_for(nm);
+        }
     }
     uintptr_t lp = gLocalPlayer.load();
     uintptr_t gm = (lp && in_maps(lp + 0xa08, 8, "r", nullptr))
@@ -2267,8 +2366,37 @@ static void select_best_tool_for(const std::string &blockName) {
     if (slot >= 0) select_hotbar_slot(slot);
 }
 
+static int find_throwaway_slot() {
+    // Java InventoryBehavior acceptableThrowawayItems (default list order):
+    // dirt, cobblestone, netherrack, stone (+ common solids). Exact-name
+    // match only: never tools/chests/saplings/empty slots.
+    static const char *kThrow[] = {
+        "minecraft:dirt", "minecraft:cobblestone", "minecraft:netherrack",
+        "minecraft:stone", "minecraft:blackstone", "minecraft:sandstone",
+        "minecraft:red_sandstone", "minecraft:deepslate", "minecraft:cobbled_deepslate",
+        "minecraft:granite", "minecraft:diorite", "minecraft:andesite",
+        "minecraft:terracotta", "minecraft:clay", "minecraft:moss_block",
+    };
+    uintptr_t begin = inventory_begin();
+    if (!begin) return -1;
+    for (const char *want : kThrow) {
+        for (int slot = 0; slot < 9; slot++) {
+            uintptr_t stack = begin + (uintptr_t)slot * 152;
+            if (!in_maps(stack, 0x28, "r", nullptr)) continue;
+            if (stack_item_name(stack) == want) return slot;
+        }
+    }
+    for (int slot = 0; slot < 9; slot++) {
+        uintptr_t stack = begin + (uintptr_t)slot * 152;
+        if (!in_maps(stack, 0x28, "r", nullptr)) continue;
+        std::string n = stack_item_name(stack);
+        if (n.size() > 7 && n.compare(n.size() - 7, 7, "_planks") == 0) return slot;
+    }
+    return -1;
+}
+
 static void select_throwaway_slot() {
-    int slot = find_hotbar_slot("", true);
+    int slot = find_throwaway_slot();
     if (slot >= 0) select_hotbar_slot(slot);
 }
 
@@ -2286,20 +2414,68 @@ static bool place8_call(int x, int y, int z, int face, int sel, float fv) {
     return true;
 }
 
-static bool aim_at_cell(int x, int y, int z) {
+static bool aim_at_point(float bcx, float bcy, float bcz) {
     uintptr_t lp = gLocalPlayer.load();
     if (!lp || !in_maps(lp + 0x56c, 12, "r", nullptr)) return false;
     float pos[3];
     memcpy(pos, (void *)(lp + 0x56c), 12);
     float eyeY = pos[1];
-    float bcx = x + 0.5f, bcy = y + 0.5f, bcz = z + 0.5f;
     float dx = bcx - pos[0], dy = bcy - eyeY, dz = bcz - pos[2];
     float yawT = atan2f(-dx, dz) * 57.2957795f;
     float pitT = atan2f(-dy, sqrtf(dx * dx + dz * dz)) * 57.2957795f;
     gNativeYaw.store(yawT);
     gNativePitch.store(pitT);
     gNativeLook.store(true);
+    {
+        // Aim the render camera (head) with a touch swipe: GameMode breaks
+        // raycast from the camera, so body-only aim misses whenever head
+        // yaw/pitch diverge from body (executor breaks stalled on this).
+        uintptr_t hel = 0;
+        if (ecs_elem(kHeadRotVt, 16, hel) && in_maps(hel, 16, "r", nullptr)) {
+            float hv[4];
+            memcpy(hv, (void *)hel, 16);
+            float headYaw = hv[0];
+            float camPitch = hv[2];
+            {
+                uintptr_t model3 = 0, hud3 = 0;
+                uintptr_t ci3 = resolve_client_instance(&model3, &hud3);
+                uintptr_t lr3 = 0, lrp3 = 0;
+                if (ci3 && in_maps(ci3 + 0x1b8, 8, "r", nullptr)) lr3 = *(uintptr_t *)(ci3 + 0x1b8);
+                if (lr3 && in_maps(lr3, 8, "r", nullptr) &&
+                    *(uintptr_t *)lr3 == gBase + 0x13a55af0 &&
+                    in_maps(lr3 + 0x430, 8, "r", nullptr))
+                    lrp3 = *(uintptr_t *)(lr3 + 0x430);
+                if (lrp3 && in_maps(lrp3, 8, "r", nullptr) &&
+                    *(uintptr_t *)lrp3 == gBase + 0x13a56340 &&
+                    in_maps(lrp3 + 0x7d8, 64, "r", nullptr)) {
+                    float camw2[16];
+                    memcpy(camw2, (void *)(lrp3 + 0x7d8), 64);
+                    float fy = -camw2[9];
+                    if (fy < -1.f) fy = -1.f;
+                    if (fy > 1.f) fy = 1.f;
+                    camPitch = asinf(fy) * 57.2957795f;
+                }
+            }
+            float yawErr = angle_diff(yawT, headYaw);
+            float pitErr = pitT - camPitch;
+            if (fabsf(yawErr) > 2.f || fabsf(pitErr) > 2.f) {
+                int dx = (int)lrintf(yawErr * 4.0f);
+                int dy = (int)lrintf(pitErr * 3.8f);
+                if (dx > 640) dx = 640; if (dx < -640) dx = -640;
+                if (dy > 640) dy = 640; if (dy < -640) dy = -640;
+                char sb[256];
+                snprintf(sb, sizeof(sb),
+                    "{\"action\":\"swipe\",\"x1\":960,\"y1\":540,\"x2\":%d,\"y2\":%d,\"durationMs\":110}",
+                    960 + dx, 540 + dy);
+                engine_rpc(sb);
+            }
+        }
+    }
     return true;
+}
+
+static bool aim_at_cell(int x, int y, int z) {
+    return aim_at_point(x + 0.5f, y + 0.5f, z + 0.5f);
 }
 
 static int face_toward_player(int bx, int by, int bz) {
@@ -2714,7 +2890,7 @@ static void overlay_publish() {
     bool publishPath = !gBtActive || (gBtPtr && gBtPtr->executing());
     if (publishPath) {
         for (auto &st : gExec.steps)
-            path.push_back(baritone::render::Vec3(st.pos.x + 0.5f, st.pos.y + 0.5f, st.pos.z + 0.5f));
+            path.push_back(baritone::render::Vec3(st.pos.x + 0.5f, st.pos.y + 0.12f, st.pos.z + 0.5f));
     }
     bool hasGoal = gHasGoal;
     baritone::render::BlockPos goal{gGoalSpec.x, gGoalSpec.y, gGoalSpec.z};
@@ -2853,6 +3029,635 @@ static void buildViewProj(float ex, float ey, float ez, float yawDeg, float pitc
     mat4Mul(proj, view, out);
 }
 
+/* ---- In-game chat: '#' intercept, [Baritone] HUD output, autocomplete ----
+ * Outgoing chat is built by the game in the function at mcpe+0xa58e9ac
+ * (this, const std::string& text): it constructs a TextPacket on the stack
+ * and dispatches it through the packet-sender table. We detour that entry:
+ * a leading '#' runs the src2 command locally and suppresses the send.
+ * Replies are shown via GuiData's display function at mcpe+0x10051da8
+ * (GuiData* via LocalPlayer+0xca8 -> ClientInstance+0x658).
+ * Autocomplete: when the chat screen is open, the typed text is snapshot on
+ * the tick thread (getText at mcpe+0xa58fdd8 on [chat+0x9e0] service) and a
+ * suggestion popup is drawn in NDC space by the swap-thread overlay. */
+static std::mutex gChatMutex;
+static bool gChatOpenSnap = false;
+static std::string gChatTextSnap;
+static std::vector<std::string> gChatSuggSnap;
+
+static bool readLibcxxString(const void *obj, std::string &out) {
+    if (!obj || !in_maps((uintptr_t)obj, 24, "r", nullptr)) return false;
+    const unsigned char *b = (const unsigned char *)obj;
+    const char *data = nullptr;
+    size_t len = 0;
+    if (b[0] & 1) {
+        memcpy(&len, b + 8, 8);
+        memcpy(&data, b + 16, 8);
+        if (len > 4096 || !data || !in_maps((uintptr_t)data, len, "r", nullptr)) return false;
+    } else {
+        len = b[0] >> 1;
+        data = (const char *)b + 1;
+        if (len > 22) return false;
+    }
+    out.assign(data, len);
+    return true;
+}
+
+static uintptr_t resolveGuiData() {
+    uintptr_t lp = gLocalPlayer.load();
+    if (!lp || !in_maps(lp + 0xca8, 8, "r", nullptr)) return 0;
+    uintptr_t ci = *(uintptr_t *)(lp + 0xca8);
+    if (!ci || !in_maps(ci, 8, "r", nullptr)) return 0;
+    bool ciOk = false;
+    for (auto v : kClientInstanceVts) if (*(uintptr_t *)ci == gBase + v) ciOk = true;
+    if (!ciOk || !in_maps(ci + 0x658, 8, "r", nullptr)) return 0;
+    uintptr_t gui = *(uintptr_t *)(ci + 0x658);
+    if (!gui || !in_maps(gui, 8, "r", nullptr)) return 0;
+    if (*(uintptr_t *)gui != gBase + 0x1387aed0) return 0;
+    return gui;
+}
+
+/* Display-fn `this` is an embedded subobject inside GuiData: the fn uses
+ * a vector at this+0x258 (element 0x90) and a queue/mutex at this+0x168.
+ * GuiData's history vector sits at +0x498, giving offset 0x240 (tunable
+ * live via disp_test while verifying). */
+static std::atomic<unsigned> gDispOff{0x240};
+static std::atomic<uint64_t> gLastA2{0};
+static std::atomic<uint64_t> gLastA3Off{0};
+static std::mutex gChatSendMutex;
+static bool gChatSendTickPending = false;
+static std::string gChatSendTickText;
+
+static std::mutex gReplyMutex;
+static std::vector<std::pair<std::string, uint64_t>> gReplyLines;
+
+static void pushReplyLine(const std::string &line) {
+    std::string clean;
+    for (size_t i = 0; i < line.size();) {
+        unsigned char c = (unsigned char)line[i];
+        if (c == 0xC2 && i + 2 < line.size() && (unsigned char)line[i + 1] == 0xA7) {
+            i += 3; // strip section-sign + colour code (glyph font is ASCII)
+            continue;
+        }
+        clean += (char)c;
+        i++;
+    }
+    std::lock_guard<std::mutex> lk(gReplyMutex);
+    gReplyLines.push_back({clean, mono_ms()});
+    if (gReplyLines.size() > 6)
+        gReplyLines.erase(gReplyLines.begin(),
+                          gReplyLines.begin() + (long)(gReplyLines.size() - 6));
+}
+
+/* [Baritone] replies render as an in-game HUD log (top-left, auto-fading)
+ * via the eglSwapBuffers 2D pass. The engine GuiData display entry's
+ * owner object (ChatLoggingEventListener) could not be resolved reliably
+ * in-harness (loopback/IME paths wedge), so the reliable overlay HUD is
+ * the shipping path; lines also go to the mod log. */
+static void chatDisplay(const std::string &text) {
+    pushReplyLine(text);
+    bt_exc_log("display", text);
+}
+
+static std::atomic<bool> gFmtTrace{false};
+static int64_t (*gOrigFmt)(void *, void *, void *, void *, void *, void *, void *, void *) = nullptr;
+static int64_t OnFmtTrace(void *a0, void *a1, void *a2, void *a3, void *a4,
+                          void *a5, void *a6, void *a7) {
+    if (gFmtTrace.load()) {
+        uintptr_t vt = (a0 && in_maps((uintptr_t)a0, 8, "r", nullptr))
+                           ? *(uintptr_t *)a0
+                           : 0;
+        char lb[256];
+        snprintf(lb, sizeof(lb), "this=0x%llx vt=0x%llx a1=0x%llx",
+                 (unsigned long long)(uintptr_t)a0,
+                 (unsigned long long)vt,
+                 (unsigned long long)(uintptr_t)a1);
+        bt_exc_log("fmt", lb);
+    }
+    return gOrigFmt ? gOrigFmt(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
+}
+
+static int64_t (*gOrigDisp)(void *, void *, void *, void *, void *, void *, void *, void *) = nullptr;
+static int64_t OnDispTrace(void *a0, void *a1, void *a2, void *a3, void *a4,
+                           void *a5, void *a6, void *a7) {
+    if (gFmtTrace.load()) {
+        uintptr_t vt = (a0 && in_maps((uintptr_t)a0, 8, "r", nullptr))
+                           ? *(uintptr_t *)a0
+                           : 0;
+        std::string s1;
+        bool ok1 = a1 && readLibcxxString(a1, s1);
+        char lb[320];
+        snprintf(lb, sizeof(lb), "this=0x%llx vt=0x%llx a2=0x%llx str=%.80s",
+                 (unsigned long long)(uintptr_t)a0,
+                 (unsigned long long)vt,
+                 (unsigned long long)(uintptr_t)a2,
+                 ok1 ? s1.c_str() : "<notstr>");
+        bt_exc_log("disp", lb);
+    }
+    return gOrigDisp ? gOrigDisp(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void *gOrigChatSendPtr = nullptr;
+
+/* Returns 1 if the message was a '#' Baritone command (handled locally,
+ * *outRes receives the value to return to the original caller), else 0. */
+extern "C" int bt_chat_submit_handler(void *self, void *textObj, int64_t *outRes,
+                                        void *a2v, void *a3v) {
+    if (!textObj || !gBtActive) return 0;
+    std::string text;
+    if (!readLibcxxString(textObj, text)) return 0;
+    gLastA2.store((uint64_t)(uintptr_t)a2v);
+    gLastA3Off.store((uint64_t)((uintptr_t)a3v - gBase));
+    {
+        char lb0[320];
+        snprintf(lb0, sizeof(lb0), "raw text=%.60s a2=0x%llx a3off=0x%llx",
+                 text.c_str(), (unsigned long long)(uintptr_t)a2v,
+                 (unsigned long long)gLastA3Off.load());
+        bt_exc_log("chatsend", lb0);
+    }
+    if (text.empty() || text[0] != '#') return 0;
+    {
+        uintptr_t svt = (self && in_maps((uintptr_t)self, 8, "r", nullptr))
+                            ? *(uintptr_t *)self
+                            : 0;
+        char lb2[256];
+        snprintf(lb2, sizeof(lb2), "text=%s self=0x%llx svt=0x%llx",
+                 text.c_str(), (unsigned long long)(uintptr_t)self,
+                 (unsigned long long)svt);
+        bt_exc_log("chatsend", lb2);
+    }
+    std::string line = text.substr(1);
+    {
+        size_t p0 = line.find(' ');
+        size_t nn = (p0 == std::string::npos) ? line.size() : p0;
+        for (size_t i = 0; i < nn; i++)
+            line[i] = (char)std::tolower((unsigned char)line[i]);
+    }
+    bt().setPlayer(make_player_state());
+    baritone::bt::CommandResult cr = bt().runCommand(line, mono_ms());
+    bt_exc_log("chatsend", "ran outlen=" + std::to_string(cr.output.size()));
+    std::string body = cr.output.empty() ? std::string("(no output)") : cr.output;
+    size_t st = 0;
+    int shown = 0;
+    while (st <= body.size() && shown < 12) {
+        size_t nl = body.find('\n', st);
+        std::string one = body.substr(
+            st, nl == std::string::npos ? std::string::npos : nl - st);
+        if (!one.empty() && one.back() == '\r') one.pop_back();
+        chatDisplay(std::string("\xC2\xA7" "d[Baritone]\xC2\xA7" "r ") + one);
+        shown++;
+        if (nl == std::string::npos) break;
+        st = nl + 1;
+    }
+    bt_exc_log("chatsend", "handled");
+    *outRes = 1;
+    return 1;
+}
+
+/* Naked stub: preserves every argument register (x0-x7, d0-d7) around the
+ * handler and tail-branches to the original for non-'#' messages, so the
+ * passthrough path is bit-identical to vanilla (a C++ frame in between
+ * wedged the game inside the original send function). */
+extern "C" __attribute__((naked, visibility("hidden"))) void bt_on_chat_send() {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "mov x29, sp\n"
+        "sub sp, sp, #0xa0\n"
+        "stp x0, x1, [sp, #0]\n"
+        "stp x2, x3, [sp, #16]\n"
+        "stp x4, x5, [sp, #32]\n"
+        "stp x6, x7, [sp, #48]\n"
+        "stp d0, d1, [sp, #64]\n"
+        "stp d2, d3, [sp, #80]\n"
+        "stp d4, d5, [sp, #96]\n"
+        "stp d6, d7, [sp, #112]\n"
+        "add x2, sp, #128\n"
+        "ldp x16, x17, [sp, #16]\n"
+        "mov x3, x16\n"
+        "mov x4, x17\n"
+        "bl bt_chat_submit_handler\n"
+        "tbz w0, #0, 1f\n"
+        "ldp x0, x1, [sp, #128]\n"
+        "b 2f\n"
+        "1:\n"
+        "ldp x0, x1, [sp, #0]\n"
+        "ldp x2, x3, [sp, #16]\n"
+        "ldp x4, x5, [sp, #32]\n"
+        "ldp x6, x7, [sp, #48]\n"
+        "ldp d0, d1, [sp, #64]\n"
+        "ldp d2, d3, [sp, #80]\n"
+        "ldp d4, d5, [sp, #96]\n"
+        "ldp d6, d7, [sp, #112]\n"
+        "add sp, sp, #0xa0\n"
+        "ldp x29, x30, [sp], #16\n"
+        "adrp x16, gOrigChatSendPtr\n"
+        "ldr x16, [x16, :lo12:gOrigChatSendPtr]\n"
+        "br x16\n"
+        "2:\n"
+        "add sp, sp, #0xa0\n"
+        "ldp x29, x30, [sp], #16\n"
+        "ret\n"
+        ::: "memory");
+}
+
+static const std::vector<std::string> &chatBlockCandidates() {
+    static const std::vector<std::string> v = [] {
+        std::vector<std::string> out = {
+            "grass_block","dirt","stone","cobblestone","sand","gravel","clay",
+            "obsidian","bedrock","glowstone","netherrack","deepslate","glass",
+            "snow_block","ice","pumpkin","melon","cactus","sugar_cane","hay_block",
+            "terracotta","ancient_debris","oak_leaves","birch_leaves","spruce_leaves",
+            "jungle_leaves","acacia_leaves","dark_oak_leaves","mangrove_leaves",
+            "cherry_leaves","diamond_ore","emerald_ore","iron_block","gold_block",
+            "diamond_block","emerald_block","redstone_ore","lapis_ore","copper_ore",
+            "coal_ore","iron_ore","gold_ore",
+        };
+        static const char *woods[] = {"oak","birch","spruce","jungle","acacia","dark_oak","mangrove","cherry","pale_oak","bamboo","crimson","warped"};
+        for (auto *w : woods) {
+            out.push_back(std::string(w) + "_log");
+            out.push_back(std::string(w) + "_planks");
+            out.push_back(std::string(w) + "_leaves");
+        }
+        static const char *ores[] = {"coal","iron","gold","diamond","emerald","lapis","redstone","copper","quartz"};
+        for (auto *o : ores) {
+            out.push_back(std::string(o) + "_ore");
+            out.push_back(std::string("deepslate_") + o + "_ore");
+        }
+        return out;
+    }();
+    return v;
+}
+
+static std::vector<std::string> buildChatSuggestions(const std::string &text) {
+    std::vector<std::string> out;
+    if (text.empty() || text[0] != '#') return out;
+    std::string rest = text.substr(1);
+    auto startsWith = [](const std::string &s, const std::string &p) {
+        return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
+    };
+    auto pushCap = [&](const std::string &line) {
+        if (out.size() >= 8) return;
+        for (auto &e : out) if (e == line) return;
+        out.push_back(line);
+    };
+    static const char *kCmds[][2] = {
+        {"help", "<command>"}, {"set", "<setting> [value]"}, {"goto", "<x y z|x z|block>"},
+        {"goal", "<x y z|clear>"}, {"path", ""}, {"mine", "<block...> [qty]"},
+        {"find", "<block>"}, {"farm", "[radius]"}, {"follow", "entities|player"},
+        {"tunnel", ""}, {"wp", "<save|list|goto|delete> [name]"},
+        {"sel", "<pos1|pos2|cleararea|...> [args]"}, {"proc", ""}, {"eta", ""},
+        {"version", ""}, {"repack", ""}, {"rescan", ""}, {"build", "<schematic>"},
+        {"litematica", ""}, {"come", ""}, {"thisway", "<dist>"}, {"forward", "<dist>"},
+        {"axis", ""}, {"highway", ""}, {"surface", ""}, {"top", ""}, {"invert", ""},
+        {"forcecancel", ""}, {"gc", ""}, {"render", ""}, {"pickup", ""},
+        {"explore", "[x z]"}, {"explorefilter", "<file>"}, {"blacklist", ""},
+        {"click", ""}, {"elytra", "[reset|repack|supported]"},
+        {"pause", ""}, {"resume", ""}, {"paused", ""}, {"cancel", ""}, {"stop", ""},
+        {"modified", ""}, {"reset", "[setting]"}, {"saveall", ""}, {"reloadall", ""},
+    };
+    std::string restLow = rest;
+    for (auto &ch : restLow) ch = (char)std::tolower((unsigned char)ch);
+    size_t sp = rest.find(' ');
+    if (sp == std::string::npos) {
+        for (auto &c : kCmds)
+            if (restLow.empty() || startsWith(c[0], restLow))
+                pushCap(std::string("#") + c[0] + (c[1][0] ? std::string(" ") + c[1] : std::string()));
+        return out;
+    }
+    std::string cmd = rest.substr(0, sp);
+    for (auto &ch : cmd) ch = (char)std::tolower((unsigned char)ch);
+    std::string arg = rest.substr(sp + 1);
+    while (!arg.empty() && arg[0] == ' ') arg.erase(arg.begin());
+    if (cmd == "mine" || cmd == "find" || cmd == "goto") {
+        std::string pref = arg;
+        size_t ls = pref.find_last_of(' ');
+        if (ls != std::string::npos) pref = pref.substr(ls + 1);
+        std::string low = pref;
+        for (auto &ch : low) ch = (char)std::tolower((unsigned char)ch);
+        for (auto &cand : chatBlockCandidates()) {
+            if (startsWith(cand, low)) {
+                pushCap("#" + cmd + " " + cand);
+                pushCap("#" + cmd + " " + cand + "s");
+            }
+        }
+        {
+            std::vector<std::string> snapNames;
+            {
+                std::lock_guard<std::mutex> lk(gSnapMutex);
+                snapNames = gSnap.names;
+            }
+            for (auto &full : snapNames) {
+                std::string bare = full.rfind("minecraft:", 0) == 0 ? full.substr(10) : full;
+                if (startsWith(bare, low)) pushCap("#" + cmd + " " + bare);
+            }
+        }
+        return out;
+    }
+    if (cmd == "set" || cmd == "setting" || cmd == "settings") {
+        std::string pref = arg;
+        size_t ls = pref.find(' ');
+        if (ls != std::string::npos) pref = pref.substr(0, ls);
+        gSettings.ensureInit();
+        for (auto &e : gSettings.entries)
+            if (startsWith(e.name, pref)) pushCap("#set " + e.name);
+        return out;
+    }
+    if (cmd == "wp" || cmd == "waypoints" || cmd == "waypoint") {
+        size_t sp2 = arg.find(' ');
+        if (sp2 == std::string::npos) {
+            for (auto *sub : {"save", "list", "goto", "delete", "info", "clear"})
+                if (startsWith(sub, arg)) pushCap(std::string("#wp ") + sub);
+        } else {
+            std::string sub = arg.substr(0, sp2);
+            std::string namePref = arg.substr(sp2 + 1);
+            while (!namePref.empty() && namePref[0] == ' ') namePref.erase(namePref.begin());
+            for (auto *w : bt().waypoints().all())
+                if (w && startsWith(w->name, namePref))
+                    pushCap("#wp " + sub + " " + w->name);
+        }
+        return out;
+    }
+    if (cmd == "sel" || cmd == "selection") {
+        for (auto *sub : {"pos1", "pos2", "1", "2", "cleararea", "ca", "clear", "c",
+                          "set", "fill", "walls", "shell", "sphere", "hsphere",
+                          "replace", "undo", "expand", "contract", "shift"})
+            if (startsWith(sub, arg)) pushCap(std::string("#sel ") + sub);
+        return out;
+    }
+    if (cmd == "follow") {
+        for (auto *sub : {"entities", "entity", "players", "player"})
+            if (startsWith(sub, arg)) pushCap(std::string("#follow ") + sub);
+        return out;
+    }
+    for (auto &c : kCmds)
+        if (startsWith(c[0], cmd))
+            pushCap(std::string("#") + c[0] + (c[1][0] ? std::string(" ") + c[1] : std::string()));
+    return out;
+}
+
+struct ChatGlyph { char c; const char *rows[7]; };
+static const ChatGlyph kChatGlyphs[] = {
+    {' ', {".....",".....",".....",".....",".....",".....","....."}},
+    {'!', {"..#..","..#..","..#..","..#..","..#..",".....","..#.."}},
+    {'"', {".#.#.",".#.#.",".#.#.",".....",".....",".....","....."}},
+    {'#', {".#.#.",".#.#.","#####",".#.#.",".#.#.","#####",".#.#."}},
+    {'$', {"..#..",".####","#.#..",".###.","..#.#","####.","..#.."}},
+    {'%', {"##..#","##.#.","....#","...#.","..#..",".#.##",".#..#"}},
+    {'&', {".##..","#..#.","#.#..",".#...","#.#.#","#..#.",".##.#"}},
+    {'\'', {"..#..","..#..",".#...",".....",".....",".....","....."}},
+    {'(', {"...#.","..#..",".#...",".#...",".#...","..#..","...#."}},
+    {')', {".#...","..#..","...#.","...#.","...#.","..#..",".#..."}},
+    {'*', {"..#..","#.#.#",".###.","#####",".###.","#.#.#","..#.."}},
+    {'+', {".....","..#..","..#..","#####","..#..","..#..","....."}},
+    {',', {".....",".....",".....",".....","..#..","..#..",".#..."}},
+    {'-', {".....",".....",".....","#####",".....",".....","....."}},
+    {'.', {".....",".....",".....",".....",".....",".....","..#.."}},
+    {'/', {"....#","....#","...#.","..#..",".#...","#....","#...."}},
+    {'0', {".###.","#...#","#..##","#.#.#","##..#","#...#",".###."}},
+    {'1', {"..#..",".##..","..#..","..#..","..#..","..#..",".###."}},
+    {'2', {".###.","#...#","....#","...#.","..#..",".#...","#####"}},
+    {'3', {".###.","#...#","....#","..##.","....#","#...#",".###."}},
+    {'4', {"...#.","..##.",".#.#.","#####","...#.","...#.","...#."}},
+    {'5', {"#####","#....","####.","....#","....#","#...#",".###."}},
+    {'6', {".###.","#....","#....","####.","#...#","#...#",".###."}},
+    {'7', {"#####","....#","...#.","..#..","..#..","..#..","..#.."}},
+    {'8', {".###.","#...#","#...#",".###.","#...#","#...#",".###."}},
+    {'9', {".###.","#...#","#...#",".####","....#","....#",".###."}},
+    {':', {".....","..#..","..#..",".....","..#..","..#..","....."}},
+    {';', {".....","..#..","..#..",".....","..#..","..#..",".#..."}},
+    {'<', {"...#.","..#..",".#...","#....",".#...","..#..","...#."}},
+    {'=', {".....",".....","#####",".....","#####",".....","....."}},
+    {'>', {".#...","..#..","...#.","....#","...#.","..#..",".#..."}},
+    {'?', {".###.","#...#","....#","...#.","..#..",".....","..#.."}},
+    {'@', {".###.","#...#","#.###","#.#.#","#.##.","#....",".###."}},
+    {'A', {".###.","#...#","#...#","#####","#...#","#...#","#...#"}},
+    {'B', {"####.","#...#","#...#","####.","#...#","#...#","####."}},
+    {'C', {".###.","#...#","#....","#....","#....","#...#",".###."}},
+    {'D', {"####.","#...#","#...#","#...#","#...#","#...#","####."}},
+    {'E', {"#####","#....","#....","####.","#....","#....","#####"}},
+    {'F', {"#####","#....","#....","####.","#....","#....","#...."}},
+    {'G', {".###.","#...#","#....","#.###","#...#","#...#",".###."}},
+    {'H', {"#...#","#...#","#####","#...#","#...#","#...#","#...#"}},
+    {'I', {".###.","..#..","..#..","..#..","..#..","..#..",".###."}},
+    {'J', {"..###","....#","....#","....#","....#","#...#",".###."}},
+    {'K', {"#...#","#..#.","#.#..","##...","#.#..","#..#.","#...#"}},
+    {'L', {"#....","#....","#....","#....","#....","#....","#####"}},
+    {'M', {"#...#","##.##","#.#.#","#.#.#","#...#","#...#","#...#"}},
+    {'N', {"#...#","##..#","#.#.#","#.###","#...#","#...#","#...#"}},
+    {'O', {".###.","#...#","#...#","#...#","#...#","#...#",".###."}},
+    {'P', {"####.","#...#","#...#","####.","#....","#....","#...."}},
+    {'Q', {".###.","#...#","#...#","#...#","#.#.#","#..#.",".##.#"}},
+    {'R', {"####.","#...#","#...#","####.","#.#..","#..#.","#...#"}},
+    {'S', {".####","#....","#....",".###.","....#","....#","####."}},
+    {'T', {"#####","..#..","..#..","..#..","..#..","..#..","..#.."}},
+    {'U', {"#...#","#...#","#...#","#...#","#...#","#...#",".###."}},
+    {'V', {"#...#","#...#","#...#","#...#","#...#",".#.#.","..#.."}},
+    {'W', {"#...#","#...#","#...#","#.#.#","#.#.#","#.#.#",".#.#."}},
+    {'X', {"#...#",".#.#.","..#..","..#..","..#..",".#.#.","#...#"}},
+    {'Y', {"#...#",".#.#.","..#..","..#..","..#..","..#..","..#.."}},
+    {'Z', {"#####","....#","...#.","..#..",".#...","#....","#####"}},
+    {'[', {"..###",".#...",".#...",".#...",".#...",".#...","..###"}},
+    {']', {"###..","...#.","...#.","...#.","...#.","...#.","###.."}},
+    {'_', {".....",".....",".....",".....",".....",".....","#####"}},
+    {'a', {".....",".....",".####","....#",".####","#...#",".####"}},
+    {'b', {"#....","#....","####.","#...#","#...#","#...#","####."}},
+    {'c', {".....",".....",".###.","#....","#....","#...#",".###."}},
+    {'d', {"....#","....#",".####","#...#","#...#","#...#",".####"}},
+    {'e', {".....",".....",".###.","#...#","#####","#....",".###."}},
+    {'f', {"..##.",".#...",".#...","####.",".#...",".#...",".#..."}},
+    {'g', {".....",".####","#...#","#...#",".####","....#",".##.."}},
+    {'h', {"#....","#....","####.","#...#","#...#","#...#","#...#"}},
+    {'i', {"..#..",".....",".##..","..#..","..#..","..#..","..#.."}},
+    {'j', {"...#.",".....","..##.","...#.","...#.","...#.",".##.."}},
+    {'k', {"#....","#....","#..#.","#.#..","##...","#.#..","#..#."}},
+    {'l', {"##...",".#...",".#...",".#...",".#...",".#...",".###."}},
+    {'m', {".....",".....","##.#.","#.#.#","#.#.#","#...#","#...#"}},
+    {'n', {".....",".....","####.","#...#","#...#","#...#","#...#"}},
+    {'o', {".....",".....",".###.","#...#","#...#","#...#",".###."}},
+    {'p', {".....",".....","####.","#...#","#...#","####.","#...."}},
+    {'q', {".....",".....",".####","#...#","#...#",".####","....#"}},
+    {'r', {".....",".....","#.##.","##..#","#....","#....","#...."}},
+    {'s', {".....",".....",".####","#....",".###.","....#","####."}},
+    {'t', {".#...",".#...","#####",".#...",".#...",".#...",".#.#."}},
+    {'u', {".....",".....","#...#","#...#","#...#","#...#",".####"}},
+    {'v', {".....",".....","#...#","#...#","#...#",".#.#.","..#.."}},
+    {'w', {".....",".....","#...#","#...#","#.#.#","#.#.#",".#.#."}},
+    {'x', {".....",".....","#...#",".#.#.","..#..",".#.#.","#...#"}},
+    {'y', {".....",".....","#...#","#...#",".####","....#",".##.."}},
+    {'z', {".....",".....","#####","...#.","..#..",".#...","#####"}},
+    {'{', {"...#.","..#..","..#..",".#...","..#..","..#..","...#."}},
+    {'|', {"..#..","..#..","..#..","..#..","..#..","..#..","..#.."}},
+    {'}', {".#...","..#..","..#..","...#.","..#..","..#..",".#..."}},
+    {'~', {".....",".....",".##.#","#..##",".....",".....","....."}},
+};
+
+static const char *const *chatGlyphRows(char c) {
+    for (auto &g : kChatGlyphs) if (g.c == c) return g.rows;
+    static const char *kBox[7] = {"#####", "#...#", "#...#", "#...#", "#...#", "#...#", "#####"};
+    return kBox;
+}
+
+static void buildChatPopupVerts(const std::vector<std::string> &lines,
+                                std::vector<baritone::render::LineVertex> &bg,
+                                std::vector<baritone::render::LineVertex> &fg,
+                                float topY = -0.30f, float x1v = 0.32f) {
+    using LV = baritone::render::LineVertex;
+    const float x0 = -0.96f, x1 = x1v;
+    const float lineH = 0.054f, pad = 0.014f;
+    float top = topY;
+    float y1 = top - (float)lines.size() * lineH - pad;
+    auto seg = [](std::vector<LV> &v, float ax, float ay, float bx, float by,
+                  float r, float g, float b, float a) {
+        v.push_back({ax, ay, 0.f, r, g, b, a});
+        v.push_back({bx, by, 0.f, r, g, b, a});
+    };
+    for (float y = top; y > y1; y -= 0.011f)
+        seg(bg, x0, y, x1, y, 0.f, 0.f, 0.f, 0.62f);
+    seg(bg, x0, top, x1, top, 1.f, 1.f, 1.f, 0.85f);
+    seg(bg, x0, y1, x1, y1, 1.f, 1.f, 1.f, 0.85f);
+    seg(bg, x0, top, x0, y1, 1.f, 1.f, 1.f, 0.85f);
+    seg(bg, x1, top, x1, y1, 1.f, 1.f, 1.f, 0.85f);
+    const float rowH = lineH * 0.92f / 7.f;
+    const float colW = 0.0062f;
+    for (size_t li = 0; li < lines.size(); li++) {
+        float cr = li == 0 ? 1.f : 0.95f, cg = li == 0 ? 0.92f : 0.95f, cb = li == 0 ? 0.35f : 0.95f;
+        float cx = x0 + 0.016f;
+        float lineTop = top - (float)li * lineH - pad * 0.5f;
+        for (char ch : lines[li]) {
+            const char *const *rows = chatGlyphRows(ch);
+            for (int r = 0; r < 7; r++) {
+                float yy = lineTop - (float)r * rowH - rowH * 0.5f;
+                int runStart = -1;
+                for (int c = 0; c <= 5; c++) {
+                    bool on = c < 5 && rows[r][c] == '#';
+                    if (on && runStart < 0) runStart = c;
+                    if (!on && runStart >= 0) {
+                        seg(fg, cx + (float)runStart * colW, yy, cx + (float)c * colW, yy,
+                            cr, cg, cb, 1.f);
+                        runStart = -1;
+                    }
+                }
+            }
+            cx += 6 * colW;
+            if (cx > x1 - 0.04f) break;
+        }
+    }
+}
+
+/* SprintTriggerSystem::doIntentTick exit re-assert: the intent system
+ * clears sprint (PlayerAction STOP bit) when its MI-input gates fail
+ * (touch mode / writer order), which caps speed at walk despite our
+ * per-tick flag writes. After intent runs, re-assert START-sprint and
+ * clear STOP so doActionTick sets ActorDataFlag bit3 and the speed
+ * system applies the sprint multiplier. */
+static int64_t (*gOrigIntent)(void *, void *, void *, void *, void *, void *, void *, void *,
+                              void *, void *, void *, void *, void *, void *, void *, void *) = nullptr;
+static int64_t OnIntent(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5,
+                        void *a6, void *a7, void *a8, void *a9, void *a10, void *a11,
+                        void *a12, void *a13, void *a14, void *a15) {
+    int64_t r = gOrigIntent ? gOrigIntent(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) : 0;
+    if (gNativeMove.load() && gNativeFwd.load() > 0.5f &&
+        gSettings.getBool("allowSprint", true)) {
+        uintptr_t pa = 0;
+        if (ecs_elem(0x139f9e20, 328, pa) && in_maps(pa, 8, "rw", nullptr)) {
+            *(uint64_t *)pa &= ~0x400ULL; // clear STOP-sprint bit10
+            *(uint64_t *)pa |= 0x200ULL;  // set START-sprint bit9
+        }
+        uintptr_t pir = 0;
+        if (ecs_elem(0x1384d120, 40, pir) && in_maps(pir + 9, 1, "rw", nullptr)) {
+            *(unsigned char *)(pir + 9) = 1;
+            if (in_maps(pir + 8, 1, "rw", nullptr)) *(unsigned char *)(pir + 8) = 1;
+        }
+        // VanillaClientGameplay+0x19 is the intent start-path latch the
+        // speed computation reads alongside the sprinting flag.
+        uintptr_t van = 0;
+        if (ecs_elem(0x1376fbf0, 80, van) && in_maps(van + 0x19, 1, "rw", nullptr))
+            *(unsigned char *)(van + 0x19) = 1;
+        uintptr_t ms2 = 0;
+        if (ecs_elem(0x13ac5480, 16, ms2) && in_maps(ms2, 16, "rw", nullptr)) {
+            *(float *)(ms2 + 0) = 0.13f;
+            *(float *)(ms2 + 8) = 0.13f;
+        }
+    }
+    return r;
+}
+
+static void (*gOrigRenderLevel)(void *, void *, void *, void *) = nullptr;
+
+/* Exit wrapper on LevelRendererCamera::renderLevel (slot 24, 0xb7b31f8):
+ * the original queues the whole 3D world pass into the FrameBuilder; we
+ * draw our overlay lines immediately after, before queued commands are
+ * submitted/played back. Opaque terrain drawn afterwards overwrites the
+ * lines (depthMask off), held-item/HUD later still paint over them - so
+ * the path sits genuinely inside the terrain with real occlusion. */
+static void OnRenderLevel(void *a0, void *a1, void *a2, void *a3) {
+    if (gOrigRenderLevel) gOrigRenderLevel(a0, a1, a2, a3);
+    if (!a0 || !in_maps((uintptr_t)a0, 8, "r", nullptr)) return;
+    {
+        // Shared slot24 impl across Player/Camera/Shadow vtables; accept
+        // Player + Camera, skip the shadow-depth pass instance.
+        uintptr_t vt0 = *(uintptr_t *)a0;
+        if (vt0 != gBase + 0x13a56340 && vt0 != gBase + 0x13a55ce0) return;
+    }
+    if (!gOverlayInitTried) { gOverlayInitTried = true; gOverlay.init(); }
+    if (!gLocalPlayer.load()) return;
+    uintptr_t el = 0;
+    float eye[3] = {0, 0, 0}, rot[2] = {0, 0};
+    bool havePos = ecs_elem(kStateVectorVt, 36, el) && in_maps(el, 36, "r", nullptr);
+    if (havePos) memcpy(eye, (void *)el, 12);
+    uintptr_t rl = 0;
+    bool haveRot = ecs_elem(kActorRotVt, 16, rl) && in_maps(rl, 16, "r", nullptr);
+    if (haveRot) { float v[4]; memcpy(v, (void *)rl, 16); rot[0] = v[1]; rot[1] = v[0]; }
+    if (!havePos || !haveRot) return;
+    std::vector<baritone::render::Vec3> path;
+    bool hasGoal, hasTarget, hasSel;
+    baritone::render::BlockPos goal, target, s1, s2;
+    {
+        std::lock_guard<std::mutex> lk(gOverlayMutex);
+        if (gOvPath.empty() && !gOvHasGoal && !gOvHasTarget && !gOvHasSel) return;
+        path = gOvPath;
+        hasGoal = gOvHasGoal; goal = gOvGoal;
+        hasTarget = gOvHasTarget; target = gOvTarget;
+        hasSel = gOvHasSel; s1 = gOvSel1; s2 = gOvSel2;
+    }
+    int vp[4] = {0, 0, 1920, 1080};
+    {
+        using GetIntFn = void (*)(unsigned, int *);
+        static GetIntFn getInt = nullptr;
+        if (!getInt) getInt = (GetIntFn)dlsym(RTLD_DEFAULT, "glGetIntegerv");
+        if (getInt) getInt(0x0BA2, vp);
+    }
+    float aspect = (vp[2] > 0 && vp[3] > 0) ? (float)vp[2] / (float)vp[3] : 16.0f / 9.0f;
+    float vpm[16];
+    buildViewProj(eye[0], eye[1], eye[2], rot[0], rot[1], aspect, vpm);
+    baritone::render::OverlaySettings os;
+    os.renderPath = gSettings.getBool("renderPath", true);
+    os.renderGoal = gSettings.getBool("renderGoal", true);
+    os.renderSelectionBoxes = gSettings.getBool("renderSelectionBoxes", true);
+    os.pathDepthTest = true;
+    os.goalDepthTest = true;
+    os.duplicateOnTop = true;
+    os.lineWidth = 2.5f;
+    os.boxInflate = -0.002f;
+    os.pathColor.a = 0.9f;
+    os.nextSegmentColor.a = 0.9f;
+    os.goalColor.a = 0.9f;
+    baritone::render::RenderContext rc;
+    rc.viewportWidth = vp[2];
+    rc.viewportHeight = vp[3];
+    gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm, path,
+                    hasGoal ? std::optional<baritone::render::BlockPos>(goal) : std::nullopt,
+                    hasTarget ? std::optional<baritone::render::BlockPos>(target) : std::nullopt,
+                    std::nullopt,
+                    hasSel ? std::optional<baritone::render::BlockPos>(s1) : std::nullopt,
+                    os);
+    gOverlayDrawCalls.fetch_add(1);
+    if (hasSel) {
+        gOverlay.render(rc, baritone::render::Vec3(eye[0], eye[1], eye[2]), vpm,
+                        {}, std::nullopt, std::nullopt, std::nullopt,
+                        std::optional<baritone::render::BlockPos>(s2), os);
+    }
+}
+
 static int OnSwapBuffers(void *dpy, void *surface) {
     gEglSwapHits.fetch_add(1);
     if (!gOverlayInitTried) {
@@ -2866,6 +3671,14 @@ static int OnSwapBuffers(void *dpy, void *surface) {
         {
             std::lock_guard<std::mutex> lk(gOverlayMutex);
             anyActive = !gOvPath.empty() || gOvHasGoal || gOvHasTarget || gOvHasSel;
+        }
+        {
+            std::lock_guard<std::mutex> lk(gChatMutex);
+            anyActive = anyActive || (gChatOpenSnap && !gChatSuggSnap.empty());
+        }
+        {
+            std::lock_guard<std::mutex> lk(gReplyMutex);
+            anyActive = anyActive || !gReplyLines.empty();
         }
         if (!anyActive && !gProbeEnabled.load()) {
             if (gOrigSwap)
@@ -2933,10 +3746,14 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             os.renderPath = gSettings.getBool("renderPath", true);
             os.renderGoal = gSettings.getBool("renderGoal", true);
             os.renderSelectionBoxes = gSettings.getBool("renderSelectionBoxes", true);
-            os.pathDepthTest = false;
-            os.goalDepthTest = false;
+            os.pathDepthTest = true;
+            os.goalDepthTest = true;
             os.duplicateOnTop = true;
-            os.lineWidth = 4.0f;
+            os.lineWidth = 2.5f;
+            os.boxInflate = -0.002f;
+            os.pathColor.a = 0.9f;
+            os.nextSegmentColor.a = 0.9f;
+            os.goalColor.a = 0.9f;
             baritone::render::RenderContext rc;
             rc.viewportWidth = vp[2];
             rc.viewportHeight = vp[3];
@@ -2973,25 +3790,88 @@ static int OnSwapBuffers(void *dpy, void *surface) {
             }
         }
     }
+    {
+        std::vector<std::string> sugg;
+        bool chatOpen = false;
+        std::string snapText;
+        {
+            std::lock_guard<std::mutex> lk(gChatMutex);
+            chatOpen = gChatOpenSnap;
+            sugg = gChatSuggSnap;
+            snapText = gChatTextSnap;
+        }
+        {
+            static uint64_t dbgN2 = 0;
+            if ((++dbgN2 % 30) == 0) {
+                char lb[224];
+                snprintf(lb, sizeof(lb), "chatOpen=%d sugg=%zu init=%d text=%.24s",
+                         (int)chatOpen, sugg.size(), (int)gOverlayInitTried, snapText.c_str());
+                bt_exc_log("popupdbg", lb);
+            }
+        }
+        if (!sugg.empty() && gOverlayInitTried) {
+            static uint64_t dbgExec = 0;
+            if ((++dbgExec % 120) == 0)
+                bt_exc_log("popupdraw", "exec chatOpen=" + std::to_string((int)chatOpen) +
+                                       " sugg=" + std::to_string(sugg.size()));
+            std::vector<baritone::render::LineVertex> bgv, fgv;
+            buildChatPopupVerts(sugg, bgv, fgv);
+            {
+                static uint64_t dbgN3 = 0;
+                if ((++dbgN3 % 5) == 0) {
+                    char lb[200];
+                    snprintf(lb, sizeof(lb), "draw sugg=%zu bg=%zu fg=%zu ready=%d",
+                             sugg.size(), bgv.size(), fgv.size(), (int)gOverlay.ready());
+                    bt_exc_log("popupdraw", lb);
+                }
+            }
+            {
+                static uint64_t dbgN = 0;
+                if ((++dbgN % 10) == 0) {
+                    char lb[320];
+                    snprintf(lb, sizeof(lb),
+                             "chatOpen=%d sugg=%zu bg=%zu fg=%zu ready=%d first=%s",
+                             (int)chatOpen, sugg.size(), bgv.size(), fgv.size(),
+                             (int)gOverlay.ready(),
+                             sugg.empty() ? "-" : sugg[0].c_str());
+                    bt_exc_log("popup", lb);
+                }
+            }
+            if (!bgv.empty()) gOverlay.renderCustomVerts(bgv, 9.0f);
+            if (!fgv.empty()) gOverlay.renderCustomVerts(fgv, 4.0f);
+        }
+    }
+    {
+        std::vector<std::string> lines;
+        uint64_t newest = 0;
+        {
+            std::lock_guard<std::mutex> lk(gReplyMutex);
+            uint64_t nowR = mono_ms();
+            for (auto &pr : gReplyLines)
+                if (nowR - pr.second < 10000) { lines.push_back(pr.first); newest = pr.second; }
+        }
+        if (!lines.empty() && gOverlayInitTried) {
+            uint64_t age = mono_ms() - newest;
+            float fade = age < 7000 ? 1.0f : 1.0f - (float)(age - 7000) / 3000.0f;
+            if (fade > 0.05f) {
+                std::vector<baritone::render::LineVertex> bgv, fgv;
+                buildChatPopupVerts(lines, bgv, fgv, 0.95f, 0.35f);
+                for (auto &v : bgv) v.a *= fade;
+                for (auto &v : fgv) v.a *= fade;
+                if (!bgv.empty()) gOverlay.renderCustomVerts(bgv, 9.0f);
+                if (!fgv.empty()) gOverlay.renderCustomVerts(fgv, 4.0f);
+            }
+        }
+    }
     if (gOrigSwap)
         return ((int (*)(void *, void *))gOrigSwap)(dpy, surface);
     return 1;
 }
 
 static void apply_path_tick() {
-    try {
-        fill_step();
-    } catch (const std::exception &e) {
-        bt_exc_log("fill_step", e.what());
-        gFill.active = false;
-        gFillDone = true;
-        gExec.status = "fill_error";
-    } catch (...) {
-        bt_exc_log("fill_step", "unknown exception");
-        gFill.active = false;
-        gFillDone = true;
-        gExec.status = "fill_error";
-    }
+    static int gNoPathStreak = 0;
+    static std::string gNoPathDesc;
+    fill_step();
     if (gFillDone && gPendingPath && !gCalcRunning.load()) {
         gPendingPath = false;
         start_calc();
@@ -3005,6 +3885,7 @@ static void apply_path_tick() {
         }
         gCalcDone.store(false);
         if (gBtActive && !r.steps.empty()) {
+            gNoPathStreak = 0;
             // Mirror steps for the overlay path line. The overlay reads
             // gExec.steps; src2 execution itself runs via bt().setPath().
             // gExec.active stays false so the legacy executor never runs.
@@ -3029,6 +3910,18 @@ static void apply_path_tick() {
             gExec.lastProgressMs = mono_ms();
         } else {
             gExec.status = "no_path";
+            // Java CustomGoalProcess cancels on calc failure; without this
+            // an unreachable goal loops fill->calc->no_path forever.
+            if (gGoalSpec.desc == gNoPathDesc) gNoPathStreak++;
+            else { gNoPathStreak = 1; gNoPathDesc = gGoalSpec.desc; }
+            if (gNoPathStreak >= 3 && gBtActive) {
+                bt_exc_log("calc", "no_path x3, cancelling: " + gGoalSpec.desc);
+                baritone::bt::CommandResult cr = bt().runCommand("cancel", mono_ms());
+                (void)cr;
+                gHasGoal = false;
+                gExec.status = "no_path_cancelled";
+                gNoPathStreak = 0;
+            }
             // Native fallback: direct swim-steer toward the goal while in water.
             uintptr_t lp2 = gLocalPlayer.load();
             bool inWaterNow = false;
@@ -3463,11 +4356,21 @@ static bool parseCoord(const std::string &tok, int base, int &out) {
     if (tok.empty()) return false;
     if (tok[0] == '~') {
         double d = 0;
-        if (tok.size() > 1) { try { d = std::stod(tok.substr(1)); } catch (...) { return false; } }
+        if (tok.size() > 1) {
+            const char *b = tok.c_str() + 1;
+            char *e = nullptr;
+            d = std::strtod(b, &e);
+            if (e == b) return false;
+        }
         out = base + (int)floor(d);
         return true;
     }
-    try { out = std::stoi(tok); } catch (...) { return false; }
+    {
+        char *e = nullptr;
+        long v = std::strtol(tok.c_str(), &e, 10);
+        if (e == tok.c_str()) return false;
+        out = (int)v;
+    }
     return true;
 }
 
@@ -3478,19 +4381,7 @@ static void cmd_baritone(const std::string &raw) {
         std::string line = s;
         if (!line.empty() && line[0] == '#') line = line.substr(1);
         bt().setPlayer(make_player_state());
-        baritone::bt::CommandResult cr;
-        try {
-            cr = bt().runCommand(line, mono_ms());
-        } catch (const std::exception &e) {
-            bt_exc_log("runCommand", e.what());
-            gReply = std::string("{\"ok\":false,\"engine\":\"src2\",\"output\":\"exception: ") +
-                     jsonEscape(e.what()) + "\"}";
-            return;
-        } catch (...) {
-            bt_exc_log("runCommand", "unknown exception");
-            gReply = "{\"ok\":false,\"engine\":\"src2\",\"output\":\"exception: unknown\"}";
-            return;
-        }
+        baritone::bt::CommandResult cr = bt().runCommand(line, mono_ms());
         std::string reply = std::string("{\"ok\":") + (cr.ok ? "true" : "false") +
                             ",\"engine\":\"src2\",\"output\":\"" +
                             jsonEscape(cr.output) + "\"";
@@ -3712,7 +4603,7 @@ static void cmd_baritone(const std::string &raw) {
         }
     } else if (c == "thisway" || c == "forward") {
         int dist = 100;
-        if (tk.size() >= 2) { try { dist = std::stoi(tk[1]); } catch (...) { fail("bad distance"); gReply = reply; return; } }
+        if (tk.size() >= 2) { char *e2 = nullptr; long v2 = std::strtol(tk[1].c_str(), &e2, 10); if (e2 == tk[1].c_str()) { fail("bad distance"); gReply = reply; return; } dist = (int)v2; }
         if (!hasRot) fail("no rotation");
         else {
             double rad = yaw * 0.017453292519943295;
@@ -3829,7 +4720,9 @@ static void cmd_baritone(const std::string &raw) {
             bool found = false;
             for (auto &r : rows) if (r[0] == key || r[1] == key) {
                 GoalSpec spec; spec.type = 0;
-                spec.x = std::stoi(r[2]); spec.y = std::stoi(r[3]); spec.z = std::stoi(r[4]);
+                spec.x = (int)std::strtol(r[2].c_str(), nullptr, 10);
+                spec.y = (int)std::strtol(r[3].c_str(), nullptr, 10);
+                spec.z = (int)std::strtol(r[4].c_str(), nullptr, 10);
                 spec.desc = "Waypoint " + r[0] + "/" + r[1];
                 start_pathfinding(spec);
                 found = true;
@@ -3923,11 +4816,9 @@ static void cmd_baritone(const std::string &raw) {
         gProc = ProcState();
         gProc.mode = PM_TUNNEL; gProc.active = true;
         if (tk.size() >= 4) {
-            try {
-                gProc.tunH = std::stoi(tk[1]);
-                gProc.tunW = std::stoi(tk[2]);
-                gProc.tunDepth = std::stoi(tk[3]);
-            } catch (...) {}
+            gProc.tunH = (int)std::strtol(tk[1].c_str(), nullptr, 10);
+            gProc.tunW = (int)std::strtol(tk[2].c_str(), nullptr, 10);
+            gProc.tunDepth = (int)std::strtol(tk[3].c_str(), nullptr, 10);
         }
         if (gProc.tunH < 1) gProc.tunH = 2;
         if (gProc.tunW < 1) gProc.tunW = 1;
@@ -4008,7 +4899,7 @@ static void cmd_baritone(const std::string &raw) {
                 int dirx = 0, dirz = 0, n = 1;
                 if (tk.size() >= 4) {
                     std::string d = tk[2];
-                    try { n = std::stoi(tk[3]); } catch (...) {}
+                    { char *e3 = nullptr; long v3 = std::strtol(tk[3].c_str(), &e3, 10); if (e3 != tk[3].c_str()) n = (int)v3; }
                     if (d == "north") dirz = -1; else if (d == "south") dirz = 1;
                     else if (d == "east") dirx = 1; else if (d == "west") dirx = -1;
                     else if (d == "up") dirz = 0;
@@ -4979,8 +5870,7 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("input_probe", 0) == 0) return cmd_input_probe(cmd);
     if (cmd.rfind("lp_break ", 0) == 0) return cmd_lp_break(cmd);
     if (cmd.rfind("baritone_cmd ", 0) == 0) {
-        try { cmd_baritone(cmd.substr(13)); }
-        catch (...) { gReply = "{\"ok\":false,\"error\":\"baritone_cmd exception\"}"; }
+        cmd_baritone(cmd.substr(13));
         return;
     }
     if (cmd.rfind("lp_look_slew ", 0) == 0) {
@@ -5125,6 +6015,65 @@ static void handle_command(const std::string &cmd) {
     if (cmd.rfind("lp_look ", 0) == 0) return cmd_lp_look(cmd);
     if (cmd.rfind("lp_move_start", 0) == 0) return cmd_lp_move_start(cmd);
     if (cmd.rfind("lp_move_stop", 0) == 0) return cmd_lp_move_stop();
+    if (cmd.rfind("lp_sprint", 0) == 0) return cmd_lp_sprint(cmd);
+    if (cmd.rfind("chat_send ", 0) == 0) {
+        std::string msgText = cmd.substr(10);
+        uintptr_t chatObj = 0;
+        {
+            auto vtOf2 = [](uintptr_t p) -> uintptr_t {
+                return (p && in_maps(p, 8, "r", nullptr)) ? *(uintptr_t *)p : 0;
+            };
+            uintptr_t t0 = gTickThis.load(), h0 = gHudThis.load();
+            if (vtOf2(t0) == gBase + 0x138c1fb0 || vtOf2(t0) == gBase + 0x138c2170)
+                chatObj = t0;
+            else if (vtOf2(h0) == gBase + 0x138c1fb0 || vtOf2(h0) == gBase + 0x138c2170)
+                chatObj = h0;
+        }
+        uintptr_t self2 = 0;
+        if (chatObj && in_maps(chatObj + 0x8d8, 8, "r", nullptr)) {
+            uintptr_t m = *(uintptr_t *)(chatObj + 0x8d8);
+            if (m && in_maps(m, 8, "r", nullptr) &&
+                *(uintptr_t *)m == gBase + 0x13982b88)
+                self2 = m;
+        }
+        if (!self2) {
+            gReply = "{\"ok\":false,\"error\":\"no send self (open chat first)\"}";
+            return;
+        }
+        using SendFn = int64_t (*)(void *, void *, void *, void *, void *, void *, void *, void *);
+        auto sfn = (SendFn)(gBase + 0xa58e9ac);
+        std::string msgCopy = msgText;
+        bt_exc_log("chat_send", msgCopy);
+        int64_t r = sfn((void *)self2, &msgCopy, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        char bb[160];
+        snprintf(bb, sizeof(bb), "{\"ok\":true,\"ret\":%lld}", (long long)r);
+        gReply = bb;
+        return;
+    }
+    if (cmd.rfind("disp_test ", 0) == 0) {
+        unsigned off2 = 0x240;
+        sscanf(cmd.c_str(), "disp_test %x", &off2);
+        gDispOff.store(off2);
+        chatDisplay(std::string("\xC2\xA7" "d[Baritone]\xC2\xA7" "r disp_test"));
+        gReply = "{\"ok\":true}";
+        return;
+    }
+    if (cmd.rfind("chat_send_tick ", 0) == 0) {
+        {
+            std::lock_guard<std::mutex> lk(gChatSendMutex);
+            gChatSendTickText = cmd.substr(15);
+            gChatSendTickPending = true;
+        }
+        gReply = "{\"ok\":true,\"queued\":true}";
+        return;
+    }
+    if (cmd.rfind("fmt_trace", 0) == 0) {
+        int v = 0;
+        sscanf(cmd.c_str(), "fmt_trace %d", &v);
+        gFmtTrace.store(v != 0);
+        gReply = "{\"ok\":true,\"fmt_trace\":" + std::to_string(v) + "}";
+        return;
+    }
     if (cmd.rfind("lp_place8 ", 0) == 0) return cmd_lp_place8(cmd);
     if (cmd.rfind("lp_place ", 0) == 0) return cmd_lp_place(cmd);
     if (cmd.rfind("open_settings", 0) == 0) return cmd_open_settings(cmd);
@@ -5271,14 +6220,154 @@ static void OnTick(void *a, uint64_t b1, uint64_t b2, uint64_t b3,
             gClientLevelCache.store(*(uintptr_t *)(lp0 + 0x1f0));
     }
     if (gBtActive) {
-        try {
-            bt().tick(make_player_state(), mono_ms(), true, false);
-        } catch (const std::exception &e) {
-            bt_exc_log("tick", e.what());
-            bt().clearPath();
-        } catch (...) {
-            bt_exc_log("tick", "unknown exception");
-            bt().clearPath();
+        bt().tick(make_player_state(), mono_ms(), true, false);
+        // Post-spawn stall watchdog: if the executor claims to be running
+        // but the player has not moved for 2.5 s, clear the path so the
+        // process re-issues it (transient seen when #goto is issued within
+        // ~1 s of world entry, before input state is ready).
+        {
+            static float wdLastPos[3] = {0, 0, 0};
+            static uint64_t wdStillSince = 0;
+            static bool wdFired = false;
+            uintptr_t lpw = gLocalPlayer.load();
+            float pw[3] = {0, 0, 0};
+            bool havePw = lpw && in_maps(lpw + 0x56c, 12, "r", nullptr);
+            if (havePw) memcpy(pw, (void *)(lpw + 0x56c), 12);
+            uint64_t nowW = mono_ms();
+            if (havePw && bt().executing()) {
+                float moved = fabsf(pw[0] - wdLastPos[0]) + fabsf(pw[1] - wdLastPos[1]) +
+                              fabsf(pw[2] - wdLastPos[2]);
+                if (moved > 0.25f) {
+                    wdStillSince = nowW;
+                    wdFired = false;
+                } else if (!wdStillSince) {
+                    wdStillSince = nowW;
+                }
+                if (!wdFired && wdStillSince && nowW - wdStillSince > 2500) {
+                    bt_exc_log("watchdog", "cleared stalled path");
+                    bt().clearPath();
+                    wdFired = true;
+                    wdStillSince = nowW;
+                }
+                memcpy(wdLastPos, pw, 12);
+            } else {
+                wdStillSince = 0;
+                wdFired = false;
+                if (havePw) memcpy(wdLastPos, pw, 12);
+            }
+        }
+    }
+    {
+        // Snapshot chat text/suggestions on the game thread (swap thread
+        // only reads the snapshot mutex-guarded copy).
+        std::string ctext;
+        bool chatOpen = false;
+        {
+            auto vtOf = [](uintptr_t p) -> uintptr_t {
+                return (p && in_maps(p, 8, "r", nullptr)) ? *(uintptr_t *)p : 0;
+            };
+            auto isChatVt = [&](uintptr_t p) {
+                uintptr_t v = vtOf(p);
+                return v == gBase + 0x138c1fb0 || v == gBase + 0x138c2170;
+            };
+            uintptr_t hud2 = gHudThis.load();
+            uintptr_t tickObj = gTickThis.load();
+            uintptr_t chatObj = 0;
+            if (isChatVt(hud2)) chatObj = hud2;
+            else if (isChatVt(tickObj)) chatObj = tickObj;
+            // Live chat input text is stored as std::string fields inside
+            // ChatScreenController (verified by memory scan). The tick
+            // `this` adjustment varies between sessions: the text pair was
+            // observed at +0x4f8/+0x510 and at +0x9f8/+0xa10. Probe all
+            // candidates and prefer a '#' string. Reading fields directly
+            // avoids guessing a getter ABI.
+            if (chatObj) {
+                static const uintptr_t kOffs[4] = {0x4f8, 0x510, 0x9f8, 0xa10};
+                std::string best;
+                bool anyOk = false;
+                for (uintptr_t o : kOffs) {
+                    std::string cand;
+                    if (!readLibcxxString((const void *)(chatObj + o), cand))
+                        continue;
+                    anyOk = true;
+                    if (!cand.empty() && cand[0] == '#') { best = cand; break; }
+                    if (best.empty() && !cand.empty()) best = cand;
+                }
+                ctext = best;
+                if (anyOk) chatOpen = true;
+            }
+        }
+        std::vector<std::string> sugg;
+        if (chatOpen && !ctext.empty() && ctext[0] == '#')
+            sugg = buildChatSuggestions(ctext);
+        {
+            static std::string lastChatLog;
+            if (!ctext.empty() && ctext != lastChatLog) {
+                lastChatLog = ctext;
+                bt_exc_log("chat", ctext + " sugg=" + std::to_string(sugg.size()));
+            }
+        }
+        {
+            // Latch: chatObj detection flaps between ticks (hud/tick this
+            // vt transiently mismatches), which used to overwrite a good
+            // sugg=8 snapshot with empty on the next tick. Keep the last
+            // good snapshot for 800ms after detection drops out.
+            static uint64_t lastGoodMs = 0;
+            std::lock_guard<std::mutex> lk(gChatMutex);
+            if (!sugg.empty()) {
+                gChatOpenSnap = true;
+                gChatTextSnap = ctext;
+                gChatSuggSnap = std::move(sugg);
+                lastGoodMs = mono_ms();
+            } else if (chatOpen) {
+                gChatOpenSnap = true;
+                gChatTextSnap = ctext;
+                gChatSuggSnap.clear();
+                lastGoodMs = mono_ms();
+            } else if (mono_ms() - lastGoodMs > 800) {
+                gChatOpenSnap = false;
+                gChatTextSnap.clear();
+                gChatSuggSnap.clear();
+            }
+            // else: detection dropout <800ms -> keep previous snapshot
+        }
+    }
+    {
+        bool doSend = false;
+        std::string msgCopy;
+        {
+            std::lock_guard<std::mutex> lk(gChatSendMutex);
+            if (gChatSendTickPending) {
+                gChatSendTickPending = false;
+                msgCopy = gChatSendTickText;
+                doSend = true;
+            }
+        }
+        if (doSend) {
+            uintptr_t chatObj = 0;
+            auto vtOf3 = [](uintptr_t p) -> uintptr_t {
+                return (p && in_maps(p, 8, "r", nullptr)) ? *(uintptr_t *)p : 0;
+            };
+            uintptr_t t0 = gTickThis.load(), h0 = gHudThis.load();
+            if (vtOf3(t0) == gBase + 0x138c1fb0 || vtOf3(t0) == gBase + 0x138c2170)
+                chatObj = t0;
+            else if (vtOf3(h0) == gBase + 0x138c1fb0 || vtOf3(h0) == gBase + 0x138c2170)
+                chatObj = h0;
+            uintptr_t self2 = 0;
+            if (chatObj && in_maps(chatObj + 0x8d8, 8, "r", nullptr)) {
+                uintptr_t m = *(uintptr_t *)(chatObj + 0x8d8);
+                if (m && in_maps(m, 8, "r", nullptr) &&
+                    *(uintptr_t *)m == gBase + 0x13982b88)
+                    self2 = m;
+            }
+            bt_exc_log("chat_send_tick", msgCopy + (self2 ? " self-ok" : " NO-SELF"));
+            if (self2) {
+                using SendFn = int64_t (*)(void *, void *, void *, void *, void *, void *, void *, void *);
+                auto sfn = (SendFn)(gBase + 0xa58e9ac);
+                sfn((void *)self2, &msgCopy, (void *)gLastA2.load(),
+                    (void *)(gBase + gLastA3Off.load()), nullptr, nullptr, nullptr, nullptr);
+                bt_exc_log("chat_send_tick", "send returned");
+            }
         }
     }
     overlay_publish();
@@ -5554,7 +6643,11 @@ static void bt_setup() {
                 continue;
             const std::string &nm = gSnap.nameOf(kv.second);
             for (auto &w : names) {
-                if (nm == w) {
+                bool match = (w.rfind("*", 0) == 0)
+                    ? (nm.size() >= w.size() - 1 &&
+                       nm.compare(nm.size() - (w.size() - 1), std::string::npos, w.substr(1)) == 0)
+                    : (nm == w);
+                if (match) {
                     rows.push_back(std::to_string(kv.first.x) + "," + std::to_string(kv.first.y) +
                                    "," + std::to_string(kv.first.z) + "," + nm);
                     break;
@@ -5589,6 +6682,16 @@ static void bt_setup() {
         gNativeYaw.store(yaw); gNativePitch.store(pitch); gNativeLook.store(true);
     };
     h.pulse_jump = [](float vy, int ms) { vel_pulse_y(vy, (uint64_t)(ms > 0 ? ms : 150)); };
+    h.hold_jump = [](bool held) {
+        if (held) {
+            gNativeJump.store(true);
+            gNativeJumpUntilMs.store(mono_ms() + 100000ULL);
+            gNativeMove.store(true);
+        } else {
+            gNativeJump.store(false);
+            gNativeJumpUntilMs.store(0);
+        }
+    };
     h.zero_horizontal_velocity = []() { zero_hvel(); };
     h.break_block = [](int x, int y, int z) {
         uintptr_t bs = resolve_block_source();
@@ -5597,11 +6700,50 @@ static void bt_setup() {
         return break_block_at(x, y, z, face_toward_player(x, y, z));
     };
     h.place_block = [](int x, int y, int z) {
-        int slot = find_hotbar_slot("", true);
-        if (slot < 0) return false;
-        select_hotbar_slot(slot);
-        aim_at_cell(x, y - 1, z);
-        return place8_call(x, y - 1, z, 1, slot, 1.0f);
+        char plb[384];
+        snprintf(plb, sizeof(plb), "place_block target %d %d %d", x, y, z);
+        bt_exc_log("place", plb);
+        // Java attemptToPlaceABlock execution: first solid neighbour in
+        // NORTH,SOUTH,EAST,WEST,DOWN order; aim at the exact shared-face
+        // midpoint; throwaway select; GameMode buildBlock(neighbour, face);
+        // verify target is no longer air. Bedrock faces: 0 down, 1 up,
+        // 2 north, 3 south, 4 west, 5 east (face on neighbour toward target).
+        static const int kDirs[5][4] = {{0, 0, -1, 3}, {0, 0, 1, 2}, {1, 0, 0, 4}, {-1, 0, 0, 5}, {0, -1, 0, 1}};
+        uintptr_t bs = resolve_block_source();
+        if (!bs) return false;
+        int slot = find_throwaway_slot();
+        if (slot < 0) {
+            bt_exc_log("place", "no throwaway slot");
+            return false;
+        }
+        for (auto &d : kDirs) {
+            int nx = x + d[0], ny = y + d[1], nz = z + d[2];
+            uintptr_t bb = 0;
+            std::string nn = block_name_at(bs, nx, ny, nz, &bb);
+            if (nn.empty() || nn == "minecraft:air") continue;
+            auto bi = baritone::classify(nn);
+            bool solid = (bi.flags & baritone::BF_SOLID) != 0 ||
+                         nn.find("glass") != std::string::npos;
+            if (!solid) continue;
+            select_hotbar_slot(slot);
+            float fx = nx + 0.5f - 0.5f * (float)d[0];
+            float fy = ny + 0.5f - 0.5f * (float)d[1];
+            float fz = nz + 0.5f - 0.5f * (float)d[2];
+            aim_at_point(fx, fy, fz);
+            bool pok = place8_call(nx, ny, nz, d[3], slot, 1.0f);
+            uintptr_t bb2 = 0;
+            std::string after = block_name_at(bs, x, y, z, &bb2);
+            {
+                char lb2[384];
+                snprintf(lb2, sizeof(lb2), "neighbour %d %d %d face %d slot %d call=%d after=%s",
+                         nx, ny, nz, d[3], slot, (int)pok, after.c_str());
+                bt_exc_log("place", lb2);
+            }
+            if (!pok) continue;
+            if (!after.empty() && after != "minecraft:air") return true;
+            return false; // clicked a valid face but placement did not take
+        }
+        return false;
     };
     h.right_click_block = [](int x, int y, int z) {
         aim_at_cell(x, y, z);
@@ -5715,17 +6857,46 @@ static void bt_setup() {
 }
 
 static std::string bt_telemetry() {
-    char tb[512];
+    float vel[3] = {0, 0, 0};
+    uintptr_t sv = 0;
+    if (ecs_elem(kStateVectorVt, 36, sv) && in_maps(sv + 24, 12, "r", nullptr))
+        memcpy(vel, (void *)(sv + 24), 12);
+    bool sprinting = false;
+    uintptr_t adf = 0;
+    if (ecs_elem(0x1384efa8, 24, adf) && in_maps(adf, 8, "r", nullptr))
+        sprinting = (*(uint64_t *)adf & 0x8ULL) != 0;
+    float spxz = sqrtf(vel[0] * vel[0] + vel[2] * vel[2]);
+    char mshex[40] = {0};
+    {
+        uintptr_t ms = 0;
+        if (ecs_elem(0x13ac5480, 16, ms) && in_maps(ms, 16, "r", nullptr)) {
+            const unsigned char *mb = (const unsigned char *)ms;
+            for (int i = 0; i < 16; i++) snprintf(mshex + i * 2, 3, "%02x", mb[i]);
+        }
+    }
+    char tb[896];
     snprintf(tb, sizeof(tb),
              ",\"src2\":%s,\"src2_exec\":%s,\"exec_status\":\"%s\",\"calc_running\":%s,"
-             "\"fill\":\"%d/%d\",\"tick_us_max\":%llu,\"hook_fps\":%llu",
+             "\"fill\":\"%d/%d\",\"tick_us_max\":%llu,\"hook_fps\":%llu,"
+             "\"vel\":[%.3f,%.3f,%.3f],\"speed_xz\":%.3f,\"sprinting\":%s",
              gBtActive ? "true" : "false",
              (gBtPtr && gBtPtr->executing()) ? "true" : "false",
              gExec.status.c_str(),
              gCalcRunning.load() ? "true" : "false",
              gFill.done, gFill.total,
              (unsigned long long)gTickMaxUs.load(),
-             (unsigned long long)gHookFps.load());
+             (unsigned long long)gHookFps.load(),
+             vel[0], vel[1], vel[2], spxz, sprinting ? "true" : "false");
+    snprintf(tb + strlen(tb), sizeof(tb) - strlen(tb), ",\"mspeed\":\"%s\"", mshex);
+    {
+        char mahex[80] = {0};
+        uintptr_t ma = 0;
+        if (ecs_elem(0x1389d5b8, 32, ma) && in_maps(ma, 32, "r", nullptr)) {
+            const unsigned char *mb = (const unsigned char *)ma;
+            for (int i = 0; i < 32; i++) snprintf(mahex + i * 2, 3, "%02x", mb[i]);
+        }
+        snprintf(tb + strlen(tb), sizeof(tb) - strlen(tb), ",\"mattrs\":\"%s\"", mahex);
+    }
     return std::string(tb);
 }
 
@@ -5776,6 +6947,15 @@ static void *install_hooks(void *) {
                 gSwapHookStatus.store(10 + r2);
             }
         }
+    }
+    {
+        int rChat = hook((void *)(gBase + 0xa58e9ac), (void *)&bt_on_chat_send,
+                         &gOrigChatSendPtr, 200);
+        bt_exc_log("chat hook", rChat == 0 ? "ok" : "failed");
+        bt_exc_log("render hook", "disabled38 (swap-time depth draw instead)");
+        int rIntent = hook((void *)(gBase + 0xce56e1c), (void *)&OnIntent,
+                           (void **)&gOrigIntent, 200);
+        bt_exc_log("intent hook", rIntent == 0 ? "ok" : "failed");
     }
     int h0 = hook((void *)(gBase + 0xaf68c88), (void *)&OnLp0, &gOrigLp0, 200);
     int h1 = hook((void *)(gBase + 0xaf67298), (void *)&OnLp1, &gOrigLp1, 200);

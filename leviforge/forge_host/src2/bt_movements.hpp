@@ -73,9 +73,12 @@ struct MoveContext {
         std::string n = name(x, y, z);
         if (is_air_name(n)) return true;
         BlockInfo bi = classify(n);
+        if (bi.flags & BF_WATER) return true;  // swim through source water
+        if (bi.flags & BF_LAVA) return false;
+        if (n.find("_door") != std::string::npos || n.find("fence_gate") != std::string::npos)
+            return n != "minecraft:iron_door";
         if (bi.flags & BF_CLIMBABLE) return true;
         if (bi.flags & BF_PASSABLE) return true;
-        if (bi.flags & (BF_WATER | BF_LAVA)) return false;
         if (bi.flags & BF_SOLID) return false;
         return bi.flags & BF_AIR;
     }
@@ -91,6 +94,13 @@ struct MoveContext {
         if (is_air_name(n)) return true;
         BlockInfo bi = classify(n);
         return (bi.flags & BF_PASSABLE) != 0 && !water(x, y, z);
+    }
+    // MovementHelper.canPlaceAgainst: loaded && (full cube || glass)
+    bool canPlaceAgainst(int x, int y, int z) const {
+        std::string n = name(x, y, z);
+        if (is_air_name(n)) return false;
+        BlockInfo bi = classify(n);
+        return (bi.flags & BF_SOLID) != 0 || n.find("glass") != std::string::npos;
     }
     bool hasThrowaway() const {
         for (const auto &n : settings().acceptableThrowawayItems)
@@ -118,26 +128,30 @@ inline MovementState &uiSteer(MoveContext &c, MovementState &st, float worldYaw)
 }
 // Java MovementHelper.a(MovementState, IBaritone, BlockPos, boolean, boolean):588-634
 inline PlaceResult uiPlace(MoveContext &c, MovementState &st, BlockPos p, bool sneak) {
-    if (!c.settings().allowPlace || !c.hasThrowaway()) return PlaceResult::NO_OPTION;
-    float reach = 4.5f;
-    if (host::reachable(p.x, p.y, p.z, reach)) {
+    // Java MovementHelper.attemptToPlaceABlock:588-634, continueSearching=false:
+    // neighbours in NORTH,SOUTH,EAST,WEST,DOWN order; aim at the exact face
+    // midpoint between target and solid neighbour; first valid face wins.
+    if (!c.settings().allowPlace) return PlaceResult::NO_OPTION;
+    if (!c.hasThrowaway()) return PlaceResult::NO_OPTION;
+    static const int kDirs[5][3] = {{0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}, {0, -1, 0}};
+    for (auto &d : kDirs) {
+        int nx = p.x + d[0], ny = p.y + d[1], nz = p.z + d[2];
+        if (!c.canPlaceAgainst(nx, ny, nz)) continue;
+        double fx = (p.x + nx + 1) * 0.5, fy = (p.y + ny + 1) * 0.5, fz = (p.z + nz + 1) * 0.5;
+        double dx = fx - c.ps.x, dy = fy - c.ps.y, dz = fz - c.ps.z;
+        if (std::sqrt(dx * dx + dy * dy + dz * dz) > 4.5) continue;
+        float y = yaw_to(c.ps.x, c.ps.y, c.ps.z, fx, c.ps.y, fz);
+        float pit = pitch_to(c.ps.x, c.ps.y, c.ps.z, fx, fy, fz);
+        st.target(y, pit, true);
+        if (sneak) st.sneak = true;
+        return PlaceResult::READY_TO_PLACE;
+    }
+    if (host::reachable(p.x, p.y, p.z, 4.5f)) {
         float y = yaw_to(c.ps.x, c.ps.y, c.ps.z, p.x + 0.5, c.ps.y, p.z + 0.5);
         float pit = pitch_to(c.ps.x, c.ps.y, c.ps.z, p.x + 0.5, p.y + 0.5, p.z + 0.5);
         st.target(y, pit, true);
         if (sneak) st.sneak = true;
         return PlaceResult::ATTEMPTING;
-    }
-    // Supported neighbors (Movement.a[0..4]) whose placement face targets p
-    static const int off[5][3] = {{0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}};
-    for (auto &o : off) {
-        int nx = p.x + o[0], ny = p.y + o[1], nz = p.z + o[2];
-        if (!c.replaceable(nx, ny, nz)) continue;
-        float y = yaw_to(c.ps.x, c.ps.y, c.ps.z, nx + 0.5, c.ps.y, nz + 0.5);
-        float pit = pitch_to(c.ps.x, c.ps.y, c.ps.z, (nx + p.x + 1) * 0.5,
-                             (ny + p.y + 1) * 0.5, (nz + p.z + 1) * 0.5);
-        st.target(y, pit, true);
-        if (sneak) st.sneak = true;
-        return PlaceResult::READY_TO_PLACE;
     }
     return PlaceResult::NO_OPTION;
 }

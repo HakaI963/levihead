@@ -188,8 +188,12 @@ public:
             reply = "Schematic '" + full + "' requested; host must supply cells via BuilderProcess::build()";
             BlockPos origin = ctx.ps.feet();
             if (args.size() >= 5) {
-                try { origin = BlockPos{std::stoi(args[2]), std::stoi(args[3]), std::stoi(args[4])}; }
-                catch (...) {}
+                char *e1 = nullptr, *e2 = nullptr, *e3 = nullptr;
+                long v1 = std::strtol(args[2].c_str(), &e1, 10);
+                long v2 = std::strtol(args[3].c_str(), &e2, 10);
+                long v3 = std::strtol(args[4].c_str(), &e3, 10);
+                if (e1 != args[2].c_str() && e2 != args[3].c_str() && e3 != args[4].c_str())
+                    origin = BlockPos{(int)v1, (int)v2, (int)v3};
             }
             (void)origin; (void)s;
             return true;
@@ -346,12 +350,19 @@ public:
         const std::string a = args[1];
         auto relPos = [&](size_t idx, BlockPos &out) -> bool {
             if (args.size() < idx + 3) return false;
-            try {
-                out = BlockPos{std::stoi(args[idx]) + (int)ctx.ps.x,
-                               std::stoi(args[idx + 1]) + (int)ctx.ps.y,
-                               std::stoi(args[idx + 2]) + (int)ctx.ps.z};
+            {
+                char *e1 = nullptr, *e2 = nullptr, *e3 = nullptr;
+                long v1 = std::strtol(args[idx].c_str(), &e1, 10);
+                long v2 = std::strtol(args[idx + 1].c_str(), &e2, 10);
+                long v3 = std::strtol(args[idx + 2].c_str(), &e3, 10);
+                if (e1 == args[idx].c_str() || e2 == args[idx + 1].c_str() ||
+                    e3 == args[idx + 2].c_str())
+                    return false;
+                out = BlockPos{(int)v1 + (int)ctx.ps.x,
+                               (int)v2 + (int)ctx.ps.y,
+                               (int)v3 + (int)ctx.ps.z};
                 return true;
-            } catch (...) { return false; }
+            }
         };
         auto needSel = [&]() {
             if (!sel_.complete()) { reply = "No selection: use sel pos1 / sel pos2"; return false; }
@@ -446,7 +457,12 @@ public:
         } else if (a == "expand" || a == "ex" || a == "contract" || a == "ct" || a == "shift" || a == "sh") {
             if (args.size() < 5) { reply = "Usage: sel " + a + " <target> <direction> <blocks>"; return true; }
             int amount = 0;
-            try { amount = std::stoi(args[4]); } catch (...) { reply = "Invalid amount"; return true; }
+            {
+                char *e4 = nullptr;
+                long v4 = std::strtol(args[4].c_str(), &e4, 10);
+                if (e4 == args[4].c_str()) { reply = "Invalid amount"; return true; }
+                amount = (int)v4;
+            }
             if (a == "contract" || a == "ct") amount = -amount;
             transform(args[2], args[3], amount, ctx);
             reply = a + " applied";

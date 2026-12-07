@@ -140,8 +140,8 @@ inline BlockInfo classify(const std::string &fullName) {
     auto eq = [&](const char *s) { return n == s; };
     auto has = [&](const char *s) { return n.find(s) != std::string::npos; };
     if (eq("air") || eq("cave_air") || eq("void_air")) { b.flags = BF_AIR; return b; }
-    if (eq("water")) { b.flags = BF_WATER; return b; }
-    if (eq("lava")) { b.flags = BF_LAVA; return b; }
+    if (eq("water") || eq("flowing_water")) { b.flags = BF_WATER; return b; }
+    if (eq("lava") || eq("flowing_lava")) { b.flags = BF_LAVA; return b; }
     if (eq("ladder") || eq("vine") || eq("weeping_vines") || eq("weeping_vines_plant") ||
         eq("hanging_roots") || eq("twisting_vines") || eq("twisting_vines_plant") ||
         eq("cave_vines") || eq("cave_vines_plant") || eq("spore_blossom"))
@@ -268,7 +268,7 @@ struct CalcContext {
         std::string n = snap->nameOf(b);
         if (has(b, BF_AIR)) return true;
         if (isDoor(n) || isFenceGate(n)) return !isIronDoor(n);
-        if (isCarpet(n) || isSnow(n)) return walkThroughAt(x, y - 1, z);
+        if (isCarpet(n) || isSnow(n)) return standableAt(x, y - 1, z); // Java MAYBE -> canWalkOn(below)
         if (isWater(b)) {
             if (s.assumeWalkOnWater) return false;
             BlockInfo above = at(x, y + 1, z);
@@ -309,10 +309,12 @@ struct CalcContext {
             n == "minecraft:ender_chest")
             return true;
         if (isWater(b)) {
-            // Swimmable: the host executor swims natively in water, so a
-            // submerged cell counts as standable for pathing purposes
-            // (Java Baritone restricts this; we allow swimming by design).
-            return true;
+            // Java canWalkOn MAYBE resolution: standable iff above is water
+            // XOR assumeWalkOnWater (lily pad / carpet above always true).
+            std::string an = snap->nameOf(at(x, y + 1, z));
+            if (an == "minecraft:lily_pad" || isCarpet(an)) return true;
+            bool aboveWater = isWater(at(x, y + 1, z));
+            return aboveWater != s.assumeWalkOnWater;
         }
         if (isLava(b)) return s.assumeWalkOnLava;
         if (isStairs(b)) return true;
@@ -364,11 +366,8 @@ struct CalcContext {
         double mult = breakMult(n);
         if (mult >= COST_INF) return COST_INF;
         if (inList(s.blocksToDisallowBreaking, n)) return COST_INF;
-        // falling-block support check (avoidUpdatingFallingBlocks): simplified
-        if (s.avoidUpdatingFallingBlocks && isFalling(n)) {
-            BlockInfo below = at(x, y - 1, z);
-            if (!isFullBlock(below) && !isFluid(below)) return COST_INF;
-        }
+        // Java path break-cost has no falling-block INF here (that rule
+        // lives in avoidBreaking neighbour checks, applied at execution).
         float hardness = b.hardness;
         if (hardness < 0) return COST_INF; // bedrock
         double speed = 1.0 / std::max(0.05f, hardness * 30.0f); // hand mining, blocks/tick

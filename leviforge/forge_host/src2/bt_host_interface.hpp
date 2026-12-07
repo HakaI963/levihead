@@ -312,6 +312,7 @@ struct Hooks {
 
     // actuation
     void (*set_move)(float fwd, float strafe, bool sprint, bool sneak) = nullptr;
+    void (*hold_jump)(bool held) = nullptr;
     void (*set_look)(float yaw, float pitch) = nullptr;    // slew, host chooses rate
     void (*pulse_jump)(float vy, int durationMs) = nullptr;
     void (*zero_horizontal_velocity)() = nullptr;
@@ -357,6 +358,7 @@ inline int block_age(int x, int y, int z) {
 inline void set_move(float fwd, float strafe, bool sprint, bool sneak) {
     if (hooks().set_move) hooks().set_move(fwd, strafe, sprint, sneak);
 }
+inline void hold_jump(bool held) { if (hooks().hold_jump) hooks().hold_jump(held); }
 inline void stop_move() { set_move(0.0f, 0.0f, false, false); }
 inline void set_look(float yaw, float pitch) {
     if (hooks().set_look) hooks().set_look(yaw, pitch);
@@ -427,8 +429,55 @@ inline bool is_dangerous_name(const std::string &n, const RuntimeSettings &s) {
            n == "minecraft:end_portal" ||
            (n == "minecraft:magma_block" && !s.allowWalkOnMagmaBlocks);
 }
+inline bool is_fluid_name(const std::string &n) {
+    return n == "minecraft:water" || n == "minecraft:flowing_water" ||
+           n == "minecraft:lava" || n == "minecraft:flowing_lava";
+}
+inline bool nameNeverBreak(const std::string &n) {
+    // Hard never-break set (MovementHelper + host guard): air/fluids and
+    // unbreakable blocks are never valid break targets.
+    if (n.empty() || is_air_name(n) || is_fluid_name(n)) return true;
+    return n.find("bedrock") != std::string::npos || n == "minecraft:barrier" ||
+           n == "minecraft:end_portal_frame" || n == "minecraft:command_block" ||
+           n == "minecraft:chain_command_block" || n == "minecraft:repeating_command_block";
+}
+inline bool is_falling_name(const std::string &n) {
+    return n == "minecraft:sand" || n == "minecraft:red_sand" || n == "minecraft:gravel" ||
+           n.find("concrete_powder") != std::string::npos ||
+           n.find("anvil") != std::string::npos || n.find("dragon_egg") != std::string::npos;
+}
+// MovementHelper.avoidBreaking:86-104 ported (live names via host).
+inline bool avoidBreakingAt(int x, int y, int z, const RuntimeSettings &s) {
+    std::string n = host::block_name(x, y, z);
+    if (nameNeverBreak(n)) return true;
+    if (n == "minecraft:ice" || n.find("infested") != std::string::npos) return true;
+    if (in_list(s.blocksToDisallowBreaking, n)) return true;
+    auto liquidTrigger = [&](int nx, int ny, int nz, bool isAbove) -> bool {
+        std::string nn = host::block_name(nx, ny, nz);
+        if (!is_fluid_name(nn)) return false;
+        if (isAbove || s.strictLiquidCheck) return true;
+        bool source = (nn == "minecraft:water" || nn == "minecraft:lava");
+        if (source) return true;
+        return !is_fluid_name(host::block_name(nx, ny - 1, nz));
+    };
+    if (liquidTrigger(x, y + 1, z, true)) return true;
+    static const int kSide[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    for (auto &d : kSide) {
+        int nx = x + d[0], nz = z + d[1];
+        std::string nn = host::block_name(nx, y, nz);
+        if (s.avoidUpdatingFallingBlocks && is_falling_name(nn)) {
+            std::string below = host::block_name(nx, y - 1, nz);
+            BlockInfo bi = classify(below);
+            bool freeBelow = is_air_name(below) || (bi.flags & BF_PASSABLE) != 0;
+            if (freeBelow) return true;
+        }
+        if (liquidTrigger(nx, y, nz, false)) return true;
+    }
+    return false;
+}
 inline bool needs_break(const std::string &n, const RuntimeSettings &s) {
     if (is_air_name(n)) return false;
+    if (nameNeverBreak(n)) return false;
     BlockInfo bi = classify(n);
     if (bi.flags & (BF_AIR | BF_PASSABLE | BF_WATER | BF_LAVA | BF_CLIMBABLE)) return false;
     if (is_dangerous_name(n, s)) return true;
@@ -437,7 +486,8 @@ inline bool needs_break(const std::string &n, const RuntimeSettings &s) {
 }
 inline bool is_standable_name(const std::string &n) {
     BlockInfo bi = classify(n);
-    return (bi.flags & (BF_SOLID | BF_SLAB | BF_STAIRS)) != 0 || is_climbable_name(n) ||
+    return (bi.flags & (BF_SOLID | BF_SLAB | BF_STAIRS)) != 0 ||
+           n.find("ladder") != std::string::npos ||
            n.find("farmland") != std::string::npos || n.find("dirt_path") != std::string::npos ||
            n.find("chest") != std::string::npos;
 }
