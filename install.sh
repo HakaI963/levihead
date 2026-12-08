@@ -5,6 +5,11 @@
 #   cd ~/levihead && ./install.sh
 # or:
 #   curl -fsSL https://raw.githubusercontent.com/HakaI963/levihead/main/install.sh | bash
+#
+# Installs: CLI shim, agent skill/context, the levihead MCP server, and
+# the display APK if dist/LeviHead-v1.1.apk is present (built by GitHub
+# Actions — download it from the workflow artifact or a v* release).
+# No mod is installed, removed or auto-enabled by this script.
 set -euo pipefail
 
 REPO_URL="${LEVIHEAD_REPO:-https://github.com/HakaI963/levihead.git}"
@@ -23,14 +28,8 @@ python3 - <<'PY'
 import sys
 if sys.version_info < (3, 9):
     raise SystemExit("Python 3.9+ is required")
-print("python", sys.version.split()[0])
+print("python", sys.version.split()[0], "(core is standard-library only)")
 PY
-
-if ! python3 -c 'import PIL' >/dev/null 2>&1; then
-  echo "==> installing Pillow (terminal live view)"
-  python3 -m pip install --user --quiet pillow || \
-    echo "    pillow install skipped; MCP/control still works"
-fi
 
 BIN="$HOME/.local/bin"
 mkdir -p "$BIN"
@@ -95,56 +94,32 @@ cat > "$HOME/.levihead/mcp.json" <<EOF
 EOF
 echo "==> generic MCP config: $HOME/.levihead/mcp.json"
 
-# Rooted Android side: install APK + LeviForge permanent native host.
+# Rooted Android side: install the display APK if one is present.
+# The APK is built by GitHub Actions (workflow artifact / v* release);
+# this repo commits no prebuilt APK. Existing mods are left untouched.
+APK="$SRC_DIR/dist/LeviHead-v1.1.apk"
 if [ "${LEVIHEAD_SKIP_ANDROID:-0}" != "1" ] && [ -d /proc/1/root ] && command -v sudo >/dev/null 2>&1; then
-  APK="$SRC_DIR/dist/LeviHead-v1.1.apk"
-  PACK="$SRC_DIR/packs/LeviForge-2.0.0-arm64-v8a.levipack"
-  if sudo -n true 2>/dev/null; then
-    if [ -f "$APK" ]; then
-      echo "==> installing LeviHead display APK"
-      sudo -n cp "$APK" /proc/1/root/data/local/tmp/LeviHead.apk
-      sudo -n chroot /proc/1/root /system/bin/sh -c \
-        'pm install -r /data/local/tmp/LeviHead.apk' || \
-        echo "    APK install skipped (already installed / signature mismatch)"
-    fi
-    if [ -f "$PACK" ]; then
-      echo "==> installing LeviForge native host (only enabled mod)"
-      sudo -n cp "$PACK" /proc/1/root/data/local/tmp/LeviForge.levipack
-      sudo -n chroot /proc/1/root /system/bin/sh -c '
-        M=/sdcard/Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods
-        rm -rf "$M/LeviControl" "$M/LeviForge"; mkdir -p "$M/LeviForge/config"
-        unzip -o -q /data/local/tmp/LeviForge.levipack -d /data/local/tmp/levihead-install
-        cp -r /data/local/tmp/levihead-install/LeviForge/. "$M/LeviForge"/
-        # Physically quarantine every other pack; never auto-enable them.
-        mkdir -p "${M}_disabled"
-        for d in "$M"/*; do
-          [ -d "$d" ] || continue
-          n=$(basename "$d")
-          [ "$n" = "LeviForge" ] && continue
-          rm -rf "${M}_disabled/$n"
-          mv "$d" "${M}_disabled/$n" 2>/dev/null || true
-        done
-        printf "[{\"name\":\"LeviForge\",\"enabled\":true,\"order\":0}]\n" > "$M/mods_config.json"
-        am start-foreground-service -n dev.levihead.terminal/.HeadlessService >/dev/null 2>&1 || true
-      ' || echo "    LeviForge mod install skipped"
-    fi
+  if [ -f "$APK" ] && sudo -n true 2>/dev/null; then
+    echo "==> installing LeviHead display APK"
+    sudo -n cp "$APK" /proc/1/root/data/local/tmp/LeviHead.apk
+    sudo -n chroot /proc/1/root /system/bin/sh -c \
+      'pm install -r /data/local/tmp/LeviHead.apk;
+       am start-foreground-service -n dev.levihead.terminal/.HeadlessService >/dev/null 2>&1 || true' || \
+      echo "    APK install skipped (already installed / signature mismatch)"
+  else
+    echo "==> no dist/LeviHead-v1.1.apk — download it from the GitHub Actions"
+    echo "    artifact or a v* release, put it in dist/, and re-run install.sh"
   fi
 fi
 
 cat <<EOF
 
-LeviForge installed.
+LeviHead installed (virtual display + MCP only; no mod bundled).
 
 Try:
+  levihead --mode doctor
   levihead --mode world-enter --world "My World"
-  python3 "$SRC_DIR/leviforge/mcp_server.py"   # stdio forge_* MCP
-  python3 -m leviforge.preview convert my.jar out/
-  python3 -m leviforge.export export project out.levipack
+  python3 "$SRC_DIR/scripts/smoke_test.py"
 
-MCP config for any AI client:
-  $(printf '%s' "$HOME/.levihead/mcp.json")
-  "$SRC_DIR/leviforge/mcp.json.example"
-
-OpenCode: levihead and leviforge MCP servers/skills are installed.
-Use forge_* tools with exact schemas; verify with forge_status and screenshots.
+MCP config for any AI client: $HOME/.levihead/mcp.json
 EOF

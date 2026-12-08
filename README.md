@@ -1,103 +1,77 @@
-# LeviForge
+# LeviHead
 
-**LeviForge** upgrades LeviHead Terminal into a modular, single-player-only,
-realtime AI mod-building engine for the **real Minecraft Bedrock 1.26.66.1**.
-It runs the actual APK/`libminecraftpe.so` on a hidden 1920x1080 virtual
-display — never a clone. It compiles no app code at runtime; one permanent
-native `.levipack` hosts every capability.
+Virtual display + MCP control for the **real** Minecraft Bedrock
+**1.26.66.1** (through LeviLauncher) on a rooted Android device.
+The game runs on a hidden virtual display; an AI agent drives it over MCP.
 
-## Components
+That's all this repo is:
 
-1. `libforge_host.so` — one permanent Preloader mod (`PL_REGISTER_MOD`,
-   ARM64, TCP `127.0.0.1:27404`, game-thread command queue). Houses controls,
-   live memory/struct inspector, Crash Guard, QuickJS-ng VM, and the native
-   control surface.
-2. `leviforge/` Python engine — build-ID/FDE/signature RVA resolver, Java→Bedrock
-   converter, deterministic software 3D preview/visual verifier, `.levipack`
-   exporter, crash watchdog, MCP server.
-3. `levihead` MCP server + Android display APK — retained for world lifecycle,
-   frame streaming, multi-touch, and terminal UI.
+- `android/` — the display app (`dev.levihead.terminal`): creates the
+  hidden virtual display, hosts the real game off-screen, streams the
+  live frame, and shows a monitor preview. Built from source in
+  GitHub Actions into `LeviHead-v1.1.apk` (nothing prebuilt is committed).
+- `levihead/` — stdlib-only Python: the device bridge (`device.py`),
+  launcher logic (`launcher.py`: mods, worlds, launch), `.levipack`
+  manifest rules (`levipack.py`), and the MCP server (`mcp_server.py`).
+
+## MCP tools (18)
+
+| Area | Tools |
+|---|---|
+| State | `levihead_status`, `levihead_doctor`, `levihead_fix` |
+| Logs | `levihead_logs`, `levihead_root` |
+| Worlds / launch | `levihead_world_list`, `levihead_world_enter` (restart+relaunch by default), `levihead_app_start`, `levihead_game_exit` |
+| Frame | `levihead_frame`, `levihead_screenshot` |
+| Mods | `levihead_mods_list`, `levihead_mod_add`, `levihead_mod_enable`, `levihead_mod_disable`, `levihead_mod_uninstall`, `levihead_mods_enforce`, `levihead_mod_restore` |
+
+No mod is bundled or required to open a world. Add your own with
+`levihead_mod_add {"path": "...", "enable": true}`, confirm with
+`levihead_mods_list`, then `levihead_world_enter {"name": "My World",
+"require_mods": ["<id>"]}`.
 
 ## Install
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/HakaI963/levihead/main/install.sh | bash
-```
-
-or:
+On the rooted device host (Linux chroot; see `AGENTS.md`):
 
 ```sh
 git clone https://github.com/HakaI963/levihead.git ~/levihead
 cd ~/levihead && ./install.sh
 ```
 
-The installer installs the display APK and the **LeviForge** native pack,
-enables only LeviForge, registers `levihead` and `leviforge` MCP servers, and
-installs the `leviforge` skill. Old LeviControl is removed.
+`install.sh`:
 
-**APK:** `dist/LeviHead-v1.1.apk` (debug-signed display/input component)  
-**Permanent native host:** `packs/LeviForge-2.0.0-arm64-v8a.levipack`
+1. installs the `levihead` CLI shim (`~/.local/bin/levihead`),
+2. installs the agent skill + agent context,
+3. registers the `levihead` MCP server (OpenCode merge + `~/.levihead/mcp.json`),
+4. installs the display APK **if** `dist/LeviHead-v1.1.apk` is present
+   (download it from the Actions artifact / GitHub release of tag `v*`;
+   CI builds it, this repo never commits an APK).
 
-## MCP
+## CLI
 
-Two local stdio servers:
+```sh
+python3 levihead.py --mode mcp          # stdio MCP server (default)
+python3 levihead.py --mode doctor       # health JSON
+python3 levihead.py --mode world-enter --world "My World"
+python3 levihead.py --mode mcp --size 2400x1080   # 20:9 virtual display
+```
 
-- `levihead` (35 tools): world/status/logs/root/screenshot/controls.
-- `leviforge` (29 tools): `forge_status`, `forge_capabilities`, `forge_cmd`,
-  `forge_move/look/attack/place/break`, `forge_mem_maps/read/write/search`,
-  `forge_inspect`, `forge_faults`, `forge_fault_test`, `forge_js_eval`,
-  `forge_convert_java`, `forge_preview`, `forge_verify_visual`,
-  `forge_export`, `forge_watchdog_*`.
+Generic MCP configs: `mcp.json.example`, `opencode-mcp.json.example`.
 
-Generic MCP config: `leviforge/mcp.json.example`. OpenCode config is updated
-automatically.
+## Build (CI only)
 
-## Phase status (honest)
+`.github/workflows/build.yml` runs on every push/PR:
 
-- **Phase 1 VERIFIED (live):** commands, move, look, attack, place/break,
-  `mem_maps`, `mem_search` (4096 hits), `inspect_block("minecraft:chest")`,
-  deliberate `nullptr` read → `fault_caught` SIGSEGV with PC/LR/SP/RVAs,
-  quarantine set, Minecraft alive at **59 FPS** (tick hits kept rising).
-- **Phase 2 PARTIAL:** QuickJS-ng hot `forge_js_eval` verified (`1+2`→3,
-  `mc.log`, syntax errors structured in ~10–50 ms). Indirect native router,
-  RAM asset splicer, and GPU `glTexSubImage2D` upload are **not implemented yet**;
-  `forge_capabilities` reports this honestly.
-- **Phase 3 VERIFIED:** Java `.jar` converter with RGBA alpha classifier
-  (opaque/alpha_test/blend), `.geo.json` + BP JSON generation, deterministic
-  isometric/GUI/sheet PNGs, `verify_visual` with missing-texture/brown-fallback/
-  sky-leak/silhouette checks. Tested with a synthetic Java block mod.
-- **Phase 4 VERIFIED:** clean `.levipack` export with collision and undefined
-  symbol checks, `project_status`, out-of-process watchdog with a real forced
-  restore, all tools exposed over MCP.
+- **python** — byte-compile check + `scripts/smoke_test.py` (MCP surface).
+- **apk** — builds `dist/LeviHead-v1.1.apk` from `android/` source with
+  `aapt2`/`d8`/`zipalign`/`apksigner` (Android 35), uploads it as an
+  artifact, and attaches it to the GitHub release on `v*` tags.
 
-## Verification evidence
+## Notes
 
-- Build ID: `e96ddd68541814923c35460f8b99f27a66c51232`; hook RVAs are FDE
-  starts with unique 48-byte signatures in `forge_offsets/<buildid>.json`.
-- Guard fault JSON:
-  `{"fault_caught":true,"signal":11,"addr":"0x0","pc":"0x...","lr":"0x...",
-  "sp":"0x...","mcpe_rva":"0x...","host_rva":"0x...","op":"fault_test",
-  "quarantined":true}`.
-- Converter test produced `preview_iso.png`, `preview_gui.png`,
-  `preview_sheet.png`, `verify.json` (all checks pass).
-- Watchdog forced restore: game PID changed, forge port back up, `ingame:true`.
+- Root display engine port: `127.0.0.1:27402`. Live frame:
+  `/data/user/0/dev.levihead.terminal/files/frame.jpg`.
+- Frames come from the app's own pipeline — never Android `screencap`/OCR.
+- Python core is standard-library only; there are no dependencies to install.
 
-## Paths
-
-- `leviforge/resolver.py` — FDE + signature + build-ID resolver/cache.
-- `leviforge/forge_host/ForgeHost.cpp` — permanent native host + Crash Guard +
-  QuickJS-ng.
-- `leviforge/preview.py`, `export.py`, `watchdog.py`, `mcp_server.py`.
-- `android/` — display app source; `levihead/` — original terminal app/MCP.
-
-## Limitations
-
-No Frida/OCR/coordinate tapping; touch uses the virtual display's input
-injection. Place/break require a valid targeted block and held item. Native
-`LocalPlayer` semantic slots, indirect hook router, RAM asset splicing and live
-GPU textures remain future work (see `forge_capabilities`). The APK is
-debug-signed and device paths assume KernelSU `/proc/1/root`.
-
-## License
-
-MIT.
+License: MIT.

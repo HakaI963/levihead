@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "leviforge": {
-      "command": "python3",
-      "args": ["/home/you/levihead/leviforge/mcp_server.py"]
-    }
-  }
-}

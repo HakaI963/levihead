@@ -1,1 +1,0 @@
-{"type":"preload-native","name":"LeviForge","author":"leviforge","version":"1.0.0-phase1","entry":"libforge_host.so","minecraft_versions":["1.26.*","1.26.6*"],"overwrite_files":[],"overwrite_folders":[]}

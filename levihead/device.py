@@ -1,13 +1,13 @@
 """Bridge to the real rooted Android host from this terminal chroot.
 
 Commands run inside the device's own root through ``chroot /proc/1/root`` so
-the real `am`, `pm`, `input`, `screencap` and launcher files are used.  No
-emulation, no Frida, no replacement engine.
+the real `am`/`pm` and launcher files are used.  No emulation, no Frida, no
+replacement engine.  This module only covers the virtual display, launching,
+frames, logs and root commands — gameplay input lives in the Android app.
 """
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import json
@@ -19,7 +19,6 @@ from typing import Any
 HOST_ROOT = "/proc/1/root"
 SHELL = "/system/bin/sh"
 FRAME_PATH = "/data/user/0/dev.levihead.terminal/files/frame.jpg"
-FRAME_ENGINE = 27402
 FRAME_NATIVE = 27404
 
 
@@ -31,8 +30,15 @@ class Android:
     def sh(self, command: str, timeout: int = 60, binary: bool = False,
            check: bool = False) -> Any:
         cmd = ["sudo", "-n", "chroot", self.host_root, SHELL, "-c", command]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=timeout)
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # No sudo / unreachable device root (e.g. off-device CI):
+            # degrade to empty output unless the caller requires success.
+            if check:
+                raise RuntimeError(f"device command unavailable: {exc}") from exc
+            return b"" if binary else ""
         if binary:
             out: Any = result.stdout
         else:
@@ -168,26 +174,6 @@ class Android:
                    f"-d {self.quote(uri)} 2>&1")
         return self.su_shell(command, timeout=90) if display else self.sh(command, timeout=90)
 
-    def keyevent(self, key: str, hold_ms: int = 0,
-                 display: str | None = None) -> str:
-        flag = f"-d {display} " if display else ""
-        if hold_ms:
-            return self.sh(f"input {flag}keyevent --duration {hold_ms} {key}")
-        return self.sh(f"input {flag}keyevent {key}")
-
-    def tap(self, x: int, y: int, display: str | None = None) -> str:
-        flag = f"-d {display} " if display else ""
-        return self.sh(f"input {flag}tap {int(x)} {int(y)}")
-
-    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 300,
-              display: str | None = None) -> str:
-        flag = f"-d {display} " if display else ""
-        return self.sh(f"input {flag}swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration)}")
-
-    def text(self, text: str, display: str | None = None) -> str:
-        flag = f"-d {display} " if display else ""
-        return self.sh(f"input {flag}text {self.quote(text)}")
-
     def port_open(self, port: int, host: str = "127.0.0.1",
                   timeout: float = 0.6) -> bool:
         try:
@@ -196,30 +182,8 @@ class Android:
         except OSError:
             return False
 
-    def _rpc(self, port: int, payload: dict[str, Any],
-             timeout: float = 20.0) -> Any:
-        with socket.create_connection(("127.0.0.1", int(port)), 3) as s:
-            s.settimeout(timeout)
-            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-        text = data.decode("utf-8", errors="replace").strip()
-        try:
-            return json.loads(text)
-        except Exception:
-            return {"ok": False, "raw": text}
-
-    def engine(self, action: str, timeout: float = 20.0,
-               **payload: Any) -> Any:
-        """Call the root display engine (27402)."""
-        return self._rpc(FRAME_ENGINE, {"action": action, **payload}, timeout)
-
     def native(self, command: str, timeout: float = 5.0) -> Any:
-        """Call the LeviControl native mod (27404) with a raw one-line command."""
+        """Call an optional user-installed native mod (27404) if present."""
         with socket.create_connection(("127.0.0.1", FRAME_NATIVE), 3) as s:
             s.settimeout(timeout)
             s.sendall((command.rstrip("\n") + "\n").encode("utf-8"))
@@ -253,9 +217,12 @@ class Android:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         src = self.host_root + FRAME_PATH
-        result = subprocess.run(
-            ["sudo", "-n", "cp", src, str(target)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        try:
+            result = subprocess.run(
+                ["sudo", "-n", "cp", src, str(target)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"live frame unavailable: {exc}") from exc
         if result.returncode != 0 or not target.exists() or \
                 target.stat().st_size < 100:
             raise RuntimeError(
@@ -277,27 +244,15 @@ class Android:
     def root(self, command: str, timeout: int = 60) -> dict[str, Any]:
         """Run a command through the device's root shell."""
         cmd = ["sudo", "-n", "chroot", self.host_root, SHELL, "-c", command]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=timeout)
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"command": command, "returncode": -1,
+                    "stdout": "", "stderr": str(exc)}
         return {"command": command, "returncode": result.returncode,
                 "stdout": result.stdout.decode("utf-8", errors="replace"),
                 "stderr": result.stderr.decode("utf-8", errors="replace")}
-
-    def screenshot(self, path: str | Path, display: str | None = None) -> dict[str, Any]:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        flag = f"-d {display}" if display else ""
-        # Stream the PNG through the device shell into a local file.
-        cmd = ["sudo", "-n", "chroot", self.host_root, SHELL, "-c",
-               f"screencap -p {flag}"]
-        with open(path, "wb") as fh:
-            result = subprocess.run(cmd, stdout=fh, stderr=subprocess.PIPE,
-                                    timeout=60)
-        if result.returncode != 0 or path.stat().st_size < 100:
-            raise RuntimeError("screencap failed: " +
-                               result.stderr.decode(errors="replace"))
-        return {"path": str(path), "bytes": path.stat().st_size,
-                "display": display or self.display_id()}
 
     def move_game_to_display(self, display_id: str) -> list[str]:
         """Move only Minecraft tasks (never other apps) to the headless display."""
@@ -319,11 +274,6 @@ class Android:
             moved.append(f"task {task_id} {current}->{display_id}: "
                          f"{result.strip()}")
         return moved
-
-    def uiautomator_dump(self) -> str:
-        self.sh("uiautomator dump /sdcard/levihead_ui.xml >/dev/null 2>&1",
-                timeout=60)
-        return self.sh("cat /sdcard/levihead_ui.xml 2>/dev/null")
 
     def copy_to_device(self, local: str | Path, remote: str) -> str:
         """Copy a file from this chroot into the device filesystem."""

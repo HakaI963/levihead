@@ -1,70 +1,54 @@
 ---
-name: leviforge
-description: "LeviForge: real Minecraft Bedrock 1.26.66.1 headless control, live memory/struct inspector, Crash Guard, QuickJS hot mods, Java->Bedrock converter, deterministic previews, .levipack exporter and crash watchdog. Use forge_* MCP tools with exact schemas."
+name: levihead
+description: "LeviHead: virtual-display + MCP control for the real Minecraft Bedrock 1.26.66.1 — open/relaunch worlds, add .levipack mods, view the live frame and read logs. Use levihead_* MCP tools with exact schemas."
 license: MIT
 metadata:
-  author: leviforge
-  version: "2.0.0"
+  author: levihead
+  version: "1.1.0"
 ---
 
-# LeviForge skill
+# LeviHead skill
 
-LeviForge runs the **real** Minecraft Bedrock 1.26.66.1 on a hidden 1920x1080
-virtual display. It replaces the old LeviControl mod with one permanent
-`libforge_host.so` preload mod (`PL_REGISTER_MOD`, TCP `127.0.0.1:27404`).
-No app restarts are needed to load scripts.
+LeviHead runs the **real** Minecraft Bedrock 1.26.66.1 on a hidden virtual
+display (1920x1080 by default) through LeviLauncher. This repo is only the
+virtual display plus the MCP surface — no mod is bundled or required.
 
 ## Golden rules
 
-1. Use `forge_*` MCP tools; schemas are exact — do not invent command formats.
-2. Verify every change with `forge_status`, `levihead_frame`/screenshots, and
-   `forge_faults`. Never trust an `ok` field alone.
-3. The agent has root: live logs, memory, process control, and watchdog are
-   available. The Crash Guard catches SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT
-   inside guarded operations and returns a structured `fault_caught` event.
-4. Cold-start worlds with `world_enter {"name":"My World"}`; gameplay handling
-   is in `forge_*` tools.
-5. Only LeviForge is enabled by default; explicitly added content mods are
-   preserved. Never re-enable every installed pack.
+1. Use `levihead_*` MCP tools; schemas are exact — do not invent commands.
+2. Verify with `levihead_frame`/`levihead_screenshot`, `levihead_doctor` and
+   the `ingame` result of `levihead_world_enter`. Never trust an `ok` alone.
+3. Open worlds with `levihead_world_enter {"name":"My World"}` (it
+   force-stops and relaunches by default). Never tap Play / screencap / OCR.
+4. If broken: `levihead_fix` → `levihead_doctor` → `levihead_logs`.
 
-## Phase status (honest)
-
-- **Phase 1 verified:** commands, move, look, attack, place/break, `mem_search`,
-  `mem_maps`, `mem_read/write`, `inspect_block` (static-RVA + bounded live
-  scan), deliberate nullptr read → `fault_caught` with game alive at 59 FPS.
-- **Phase 2 partial:** QuickJS-ng `forge_js_eval` hot eval and tick callbacks
-  work; indirect native router, RAM asset splicer and GPU texture upload are
-  still pending (check `forge_capabilities`).
-- **Phase 3 verified:** Java `.jar` converter, alpha classifier, deterministic
-  isometric/GUI/sheet previews, `forge_verify_visual`.
-- **Phase 4 verified:** clean `.levipack` export with collision/symbol checks,
-  out-of-process crash watchdog, MCP tools.
-
-## Workflow
+## Tools (18)
 
 ```text
-forge_status
-world_enter {"name":"My World"}
-forge_cmd {"command":"time set day"}
-forge_move {"direction":"forward","seconds":0.4}
-forge_look {"dx":220}
-forge_attack
-forge_inspect {"name":"minecraft:chest"}
-forge_mem_search {"value":"ff 83 03 d1","type":"aob","scope":"mc"}
-forge_js_eval {"code":"mc.log('hello')"}
-forge_fault_test        # must return fault_caught and keep the game alive
-forge_convert_java / forge_preview / forge_verify_visual
-forge_export / forge_watchdog_start
+levihead_status        levihead_doctor        levihead_fix
+levihead_logs          levihead_root
+levihead_world_list    levihead_world_enter   levihead_app_start   levihead_game_exit
+levihead_frame         levihead_screenshot
+levihead_mods_list     levihead_mod_add       levihead_mod_enable
+levihead_mod_disable   levihead_mod_uninstall levihead_mods_enforce levihead_mod_restore
 ```
+
+## Adding a mod
+
+```text
+levihead_mod_add {"path":"...","enable":true}
+levihead_mods_list                                   # confirm enabled, note id
+levihead_world_enter {"name":"My World","require_mods":["<id>"]}
+```
+
+`mod_add` takes a `.levipack`, a directory, or an `http(s)://` URL.
+No pack is auto-enabled merely for being installed.
 
 ## Files
 
-- Native host: `leviforge/forge_host/ForgeHost.cpp`, `Crash Guard` inline,
-  QuickJS-ng under `quickjs/`.
-- Resolver: `leviforge/resolver.py` (build-ID + FDE + unique signature cache).
-- Python engine: `leviforge/preview.py`, `export.py`, `watchdog.py`,
-  `mcp_server.py`.
-- APK: `dist/LeviHead-v1.1.apk`; native pack: `packs/LeviForge-2.0.0-*.levipack`.
-
-Do not hardcode unverified RVAs; everything comes from the on-disk
-`libminecraftpe.so` keyed by build ID `e96ddd68541814923c35460f8b99f27a66c51232`.
+- Display app: `android/` (built in GitHub Actions → `LeviHead-v1.1.apk`)
+- MCP server: `levihead/mcp_server.py`
+- Launcher/mods/worlds: `levihead/launcher.py`
+- Device/display bridge: `levihead/device.py`
+- `.levipack` manifest rules: `levihead/levipack.py`
+- Entry point: `levihead.py --mode mcp|doctor|world-enter`

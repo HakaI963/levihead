@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .device import Android
-from .levipack import Manifest, is_compatible, matches_pattern, sanitize_entry
+from .levipack import Manifest, is_compatible, matches_pattern
 from .protocol import CommandError
 
 LAUNCHER = "org.levimc.launcher/.ui.activities.MainActivity"
@@ -27,17 +27,11 @@ INTENT_HANDLER = "org.levimc.launcher/.ui.activities.IntentHandler"
 NATIVE_PORT = 27404
 ENGINE_PORT = 27402
 
-# Only these mods are enabled automatically.  Everything else stays disabled
-# until the user explicitly enables it.  This prevents the launcher's mod
-# sync from turning every installed pack back on.
-AUTO_ENABLE = frozenset({"LeviControl"})
-
-KEYCODES = {
-    "w": 51, "a": 29, "s": 47, "d": 32, "space": 62, "shift": 59,
-    "jump": 62, "forward": 51, "back": 47, "left": 29, "right": 32,
-    "esc": 111, "escape": 111, "enter": 66, "tab": 61,
-    "1": 8, "2": 9, "3": 10, "4": 11, "5": 12,
-}
+# No mod is enabled automatically.  A pack is enabled only when the user
+# adds it with enable=true (levihead_mod_add) or enables it explicitly.
+# This prevents the launcher's mod sync from turning every installed
+# pack back on.
+AUTO_ENABLE: frozenset[str] = frozenset()
 
 
 class LauncherShell:
@@ -48,7 +42,6 @@ class LauncherShell:
         self.minecraft_version = self.device.version("com.mojang.minecraftpe") or "1.26.66.1"
         self.launcher_version = self.device.version("org.levimc.launcher") or "?"
         self.events: list[str] = []
-        self.stopping = False
         self.log(f"device ready: Minecraft {self.minecraft_version}, "
                  f"LeviLauncher {self.launcher_version}")
 
@@ -114,9 +107,9 @@ class LauncherShell:
         """Apply the enabled-mod policy without erasing explicit additions.
 
         ``only=None`` preserves every mod explicitly enabled in
-        ``mods_config.json`` and always keeps LeviControl.  ``only=[...]`` is an
-        explicit reset to exactly that set.  ``quarantine`` moves only disabled
-        packs out of the loader directory.
+        ``mods_config.json``.  ``only=[...]`` is an explicit reset to
+        exactly that set.  ``quarantine`` moves only disabled packs out
+        of the loader directory.
         """
         entries = self.read_config()
         mods = self._discover_mod_ids()
@@ -254,7 +247,7 @@ class LauncherShell:
         if raw.startswith(("http://", "https://")):
             import urllib.request
             name = raw.split("?", 1)[0].rstrip("/").split("/")[-1] or "download.levipack"
-            target = Path("/tmp/opencode") / (
+            target = Path(tempfile.gettempdir()) / "levihead" / (
                 f"{int(time.time() * 1000)}-levihead-{name}")
             target.parent.mkdir(parents=True, exist_ok=True)
             urllib.request.urlretrieve(raw, str(target))
@@ -281,7 +274,7 @@ class LauncherShell:
                 chosen = dev
             else:
                 raise CommandError(f"device path not found: {dev}")
-            target = Path("/tmp/opencode") / (
+            target = Path(tempfile.gettempdir()) / "levihead" / (
                 f"{int(time.time() * 1000)}-{Path(chosen).name}")
             target.parent.mkdir(parents=True, exist_ok=True)
             # Stage through /data/local/tmp: the host can't reliably read
@@ -352,8 +345,8 @@ class LauncherShell:
                    f"rm -rf {shlex.quote(tmpdir)}")
             self.device.sh(cmd, timeout=120, check=True)
             installed.append(dest)
-        # Never silently enable every installed pack.  LeviControl is the only
-        # auto-enabled mod; other packs need an explicit enable=true.
+        # Never silently enable every installed pack; a pack is enabled
+        # only with an explicit enable=true.
         auto = root in AUTO_ENABLE
         self._sync_config(enable=root if (auto or enable is True) else None)
         if enable is True and not auto:
@@ -400,8 +393,7 @@ class LauncherShell:
         manifest.setdefault("author", "levihead")
         manifest.setdefault("minecraft_versions", ["1.26.*"])
         target = Path(out) if out else (
-            Path("/home/flux/levihead/packs") /
-            f"{name}-{version}-arm64-v8a.levipack")
+            Path.cwd() / "out" / f"{name}-{version}-arm64-v8a.levipack")
         target.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(f"{name}/manifest.json",
@@ -592,31 +584,54 @@ class LauncherShell:
         last["attempts"] = attempts
         return last
 
+    def _frame_info(self) -> dict[str, Any]:
+        """Size/age of the live frame.jpg from the virtual-display app."""
+        info: dict[str, Any] = {"bytes": 0}
+        try:
+            out = self.device.sh(
+                "stat -c '%s %Y' /data/user/0/dev.levihead.terminal/files/frame.jpg "
+                "2>/dev/null").strip()
+            size, mtime = (out.split() + ["0", "0"])[:2]
+            info["bytes"] = int(size or 0)
+            info["age_s"] = round(time.time() - int(mtime))
+        except Exception:
+            pass
+        info["fresh"] = info["bytes"] >= 1000 and \
+            isinstance(info.get("age_s"), (int, float)) and \
+            0 <= info["age_s"] <= 10
+        return info
+
     def wait_ingame(self, vid: str | None = None, timeout: int = 75) -> dict[str, Any]:
-        """Wait until the game is running and the HUD/frame pipeline is alive."""
-        import time as _time
-        deadline = _time.time() + max(5, int(timeout))
+        """Wait until the game is running on the virtual display.
+
+        ``ingame`` needs MinecraftActivity on top plus either a live
+        frame pipeline or an optional user native mod reporting HUD
+        ticks.  No particular mod is required to enter a world.
+        """
+        deadline = time.time() + max(5, int(timeout))
         last: dict[str, Any] = {}
-        while _time.time() < deadline:
+        while time.time() < deadline:
             current_vid = vid or self.device.virtual_display_id()
+            native = self.device.native_state()
+            frame = self._frame_info()
             last = {"game_running": self.device.is_game_running(),
                     "display": current_vid,
                     "top_activity": self.device.game_top_activity(current_vid),
-                    "native": self.device.native_state()}
-            hud = last["native"].get("hud",
-                                      last["native"].get("hud_hits", 0))
-            scr = last["native"].get("scr",
-                                      last["native"].get("tick_hits", 0))
+                    "native": native, "frame": frame}
             try:
-                top_ok = "MinecraftActivity" in (last.get("top_activity") or "")
-                ingame = (int(str(hud)) > 0 and int(str(scr)) > 100
-                          and top_ok and last.get("game_running"))
+                hud = int(str(native.get("hud", native.get("hud_hits", 0))))
+                scr = int(str(native.get("scr", native.get("tick_hits", 0))))
             except Exception:
-                ingame = False
+                hud = scr = 0
+            native_ok = hud > 0 and scr > 100
+            top_ok = "MinecraftActivity" in (last.get("top_activity") or "")
+            ingame = bool(top_ok and last.get("game_running")
+                          and (native_ok or frame["fresh"]))
+            last["native_ok"] = native_ok
             if ingame:
                 last["ingame"] = True
                 return last
-            _time.sleep(1.0)
+            time.sleep(1.0)
         last["ingame"] = False
         last["timeout"] = True
         return last
@@ -631,28 +646,6 @@ class LauncherShell:
         self.log(f"started LeviLauncher off-screen (display {vid})")
         threading.Thread(target=self._watch_game, args=(vid,), daemon=True).start()
         return {"activity": LAUNCHER, "display": vid, "am": out.strip()}
-
-    def watch(self) -> int:
-        """Keep Minecraft on the current off-screen display until interrupted."""
-        vid = self.device.ensure_headless_display()
-        self.log(f"watching display {vid}; Minecraft tasks will be pulled off-screen")
-        while not self.stopping:
-            try:
-                current = self.device.virtual_display_id()
-                if current and current != vid:
-                    vid = current
-                    self.log(f"headless display changed to {vid}")
-                if not current:
-                    vid = self.device.ensure_headless_display()
-                for line in self.device.move_game_to_display(vid):
-                    if "Unknown displayId" in line:
-                        vid = self.device.ensure_headless_display()
-                    else:
-                        self.log("moved game " + line)
-            except Exception as exc:
-                self.log(f"watch error: {exc}")
-            time.sleep(0.5)
-        return 0
 
     def monitor(self) -> dict[str, Any]:
         """Open the small on-screen window that watches the agent."""
@@ -698,30 +691,23 @@ class LauncherShell:
         path = path or str(self.root / "out" / "live.jpg")
         return self.device.latest_frame(path)
 
-    def control(self, action: str, **payload: Any) -> Any:
-        if not self.device.port_open(ENGINE_PORT):
-            raise CommandError("root engine is not running (port 27402)")
-        return self.device.engine(action, **payload)
-
-    def native(self, command: str) -> str:
-        if not self.device.port_open(NATIVE_PORT):
-            raise CommandError("LeviControl native mod is not loaded (port 27404)")
-        return self.device.native(command)
-
     def native_state(self) -> dict[str, Any]:
+        """Optional user native mod on 27404, if one is installed."""
         return self.device.native_state()
 
     def logs(self, lines: int = 80, grep: str | None = None) -> dict[str, Any]:
-        native_path = "/data/user/0/org.levimc.launcher/files/levicontrol-v33.txt"
+        # Logcat plus any *.txt logs the launcher/mod wrote under its
+        # private files dir (empty when no mod writes there).
+        mod_glob = "/data/user/0/org.levimc.launcher/files/*.txt"
         native = self.device.sh(
-            f"tail -n {max(1, int(lines))} {shlex.quote(native_path)} 2>/dev/null")
+            f"for f in {mod_glob}; do [ -f \"$f\" ] && "
+            f"tail -n {max(1, int(lines))} \"$f\"; done 2>/dev/null")
         native_lines = native.splitlines()
         if grep:
-            import re as _re
-            pat = _re.compile(grep, _re.I)
+            pat = re.compile(grep, re.I)
             native_lines = [x for x in native_lines if pat.search(x)]
         return {"lines": self.device.logs(lines, grep),
-                "native": native_lines, "path": native_path}
+                "native": native_lines, "path": mod_glob}
 
     def doctor(self) -> dict[str, Any]:
         enabled: list[str] = []
@@ -736,33 +722,17 @@ class LauncherShell:
             pass
         vid = self.device.virtual_display_id()
         native = self.device.native_state()
-        frame_info: dict[str, Any] = {}
-        try:
-            out = self.device.sh(
-                "stat -c '%s %Y' /data/user/0/dev.levihead.terminal/files/frame.jpg "
-                "2>/dev/null").strip()
-            size, mtime = (out.split() + ["0", "0"])[:2]
-            frame_info = {"bytes": int(size or 0)}
-            try:
-                frame_info["age_s"] = round(time.time() - int(mtime))
-            except Exception:
-                pass
-        except Exception:
-            pass
+        frame_info = self._frame_info()
         game_pid = self.device.sh("pidof org.levimc.launcher 2>/dev/null").strip()
         issues: list[str] = []
         if not vid:
             issues.append("headless display is missing")
         if not self.device.port_open(ENGINE_PORT):
             issues.append("root engine port 27402 is not listening")
-        if not native.get("available"):
-            issues.append("LeviControl mod port 27404 is not listening")
-        elif str(native.get("hud", "0")) == "0":
-            issues.append("HUD hook has not fired (world not fully loaded)")
         if not game_pid:
             issues.append("Minecraft is not running")
-        # Explicitly enabled add-on mods are valid; only broken/missing mods
-        # are issues.  LeviControl is the default, not the only allowed mod.
+        # A native mod on 27404 is optional (user-installed); explicitly
+        # enabled mods are valid, none is required for display/world use.
         if frame_info.get("age_s") is not None and frame_info["age_s"] > 5:
             issues.append("live frame is stale")
         return {
@@ -782,7 +752,7 @@ class LauncherShell:
             width: int | None = None, height: int | None = None) -> dict[str, Any]:
         steps: list[str] = []
         self.enforce_mods(quarantine=True)
-        steps.append("mods: only LeviControl enabled; others quarantined")
+        steps.append("mods: enabled-mod policy enforced; others quarantined")
         if width and height:
             vid = self.device.ensure_headless_display(width, height)
             steps.append(f"display resized to {width}x{height} (display {vid or '?'})")
@@ -810,132 +780,3 @@ class LauncherShell:
                 "world": target, "result": result,
                 "doctor": self.doctor()}
 
-    def key(self, name: str, hold_ms: int = 0) -> dict[str, Any]:
-        code = KEYCODES.get(name.lower(), name)
-        out = self.device.keyevent(str(code), hold_ms,
-                                   self.device.virtual_display_id())
-        return {"key": name, "keycode": code, "ms": hold_ms,
-                "result": out.strip()}
-
-    def execute(self, req: Any) -> Any:
-        """Bus-compatible entry point (same shape as the old local shell)."""
-        return self.dispatch(req.cmd, list(req.positional), dict(req.args))
-
-    def dispatch(self, cmd: str, args: list[str], opts: dict[str, Any]) -> Any:
-        c = cmd.strip().lower()
-        if c in ("help", "?"):
-            return {
-                "status": "device state",
-                "mod list": "installed mods (real launcher dirs)",
-                "mod install": "path=... [force=true] — install any .levipack",
-                "mod validate": "path=... — check a .levipack",
-                "mod enable": "id [true|false]", "mod disable": "id",
-                "mod uninstall": "id",
-                "world list": "real Minecraft worlds",
-                "world load": "name — cold-start the real game into a world",
-                "world enter": "name [restart=true] [wait=true] — same, explicit",
-                "launch": "[world] — launch via LeviLauncher",
-                "screenshot": "[path] — live frame (fast) or screenshot",
-                "frame": "[path] — copy the live frame without screencap",
-                "doctor": "check root/display/ports/mods/frame and report issues",
-                "fix": "[world] — quarantine extra mods and cold-start a world",
-                "logs": "lines=80 grep=... — live logcat tail",
-                "native": "state|openinv|hud <slot>|ci <slot>|lp <slot> — native mod",
-                "input key": "name [hold_ms]", "input tap": "x y",
-                "input swipe": "x1 y1 x2 y2 [ms]", "input text": "text",
-                "events": "recent terminal-launcher log", "quit": "stop",
-            }
-        if c == "status":
-            return self.status()
-        if c == "doctor":
-            return self.doctor()
-        if c == "fix":
-            return self.fix(opts.get("world") or (args[0] if args else None))
-        if c == "logs":
-            return self.logs(int(opts.get("lines", args[0] if args else 80)),
-                             opts.get("grep"))
-        if c == "native":
-            command = " ".join(args) or str(opts.get("command") or "state")
-            if command == "state":
-                return {"state": self.native_state()}
-            return {"command": command, "response": self.native(command)}
-        if c == "frame":
-            return self.latest_frame(opts.get("path") or (args[0] if args else None))
-        if c == "root":
-            return self.device.root(" ".join(args) or str(opts.get("command") or "id"))
-        if c == "quit":
-            self.stopping = True
-            return {"stopping": True}
-        if c == "events":
-            return {"events": self.events}
-        if c.startswith("mod "):
-            sub = c[4:]
-            if sub == "list":
-                return {"mods": self.mod_list(),
-                        "minecraft_version": self.minecraft_version}
-            if sub == "validate":
-                return self.mod_validate(str(opts.get("path") or args[0]))
-            if sub == "install":
-                return self.mod_install(str(opts.get("path") or args[0]),
-                                        bool(opts.get("force", False)),
-                                        opts.get("enable"))
-            if sub in ("enable", "disable"):
-                return self.mod_enable(args[0], sub == "enable")
-            if sub in ("add", "direct"):
-                return self.mod_add(str(opts.get("path") or args[0]),
-                                    bool(opts.get("enable", True)),
-                                    bool(opts.get("force", True)))
-            if sub == "pack":
-                return self.mod_pack(
-                    str(opts.get("source") or args[0]),
-                    opts.get("name"), str(opts.get("version", "1.0.0")),
-                    opts.get("entry"), opts.get("out"))
-            if sub in ("enforce", "only"):
-                only = opts.get("only") or args
-                if isinstance(only, str):
-                    only = [x.strip() for x in only.split(",") if x.strip()]
-                return self.enforce_mods(
-                    list(only) if only else None,
-                    bool(opts.get("quarantine", True)))
-            if sub in ("disabled", "quarantine"):
-                return {"quarantined": self.disabled_mods(),
-                        "dir": self.disabled_mods_dir}
-            if sub == "restore":
-                return self.restore_mod(args[0], bool(opts.get("enable", True)))
-            if sub in ("uninstall", "remove", "delete"):
-                return {"uninstalled": self.mod_uninstall(args[0])}
-            raise CommandError(f"unknown mod command {sub!r}")
-        if c.startswith("world "):
-            sub = c[6:]
-            if sub == "list":
-                return {"worlds": self.world_list()}
-            if sub in ("load", "open", "enter", "play"):
-                return self.world_load(
-                    str(opts.get("name") or args[0]),
-                    restart=bool(opts.get("restart", True)),
-                    wait=bool(opts.get("wait", True)),
-                    quarantine=bool(opts.get("quarantine", True)),
-                    timeout=int(opts.get("timeout", 75)))
-            raise CommandError(f"unknown world command {sub!r}")
-        if c == "launch":
-            return self.launch(args[0] if args else None)
-        if c == "screenshot":
-            return self.screenshot(opts.get("path") or (args[0] if args else None))
-        if c == "monitor":
-            return self.monitor()
-        if c.startswith("input "):
-            sub = c[6:]
-            vid = self.device.virtual_display_id()
-            if sub == "key":
-                return self.key(args[0], int(args[1]) if len(args) > 1 else 0)
-            if sub == "tap":
-                return {"tap": [int(args[0]), int(args[1])], "display": vid,
-                        "result": self.device.tap(args[0], args[1], vid).strip()}
-            if sub == "swipe":
-                return {"swipe": args[:4], "display": vid,
-                        "result": self.device.swipe(*args[:5], vid).strip()}
-            if sub == "text":
-                return {"text": " ".join(args), "display": vid,
-                        "result": self.device.text(" ".join(args), vid).strip()}
-            raise CommandError(f"unknown input command {sub!r}")
-        raise CommandError(f"unknown command {cmd!r}; use 'help'")

@@ -1,7 +1,8 @@
-"""levihead — headless, agent-drivable Minecraft-style play + .levipack loading.
+"""levihead — virtual-display + MCP control for real Minecraft Bedrock.
 
-The public surface for tools and agents is the JSON-lines protocol in
-``levihead.protocol`` and the command dispatcher in ``levihead.shell.Shell``.
+The agent surface is the MCP server in ``levihead.mcp_server`` backed by
+``levihead.launcher.LauncherShell`` (mods, worlds, launch) and
+``levihead.device.Android`` (the rooted device / virtual display).
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

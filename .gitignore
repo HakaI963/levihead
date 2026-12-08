@@ -6,7 +6,8 @@ __pycache__/
 data/
 out/
 build/
-build_classes/
-build_dex/
+android/build/
 .venv/
 *.idsig
+# APKs are built by GitHub Actions, never committed.
+dist/*.apk
