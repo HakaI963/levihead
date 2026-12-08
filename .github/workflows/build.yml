@@ -34,10 +34,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      # GitHub's ubuntu runners ship an Android SDK; use its sdkmanager
+      # directly (setup-android@v3 breaks on current cmdline-tools).
       - name: Install Android SDK 35 + build-tools
-        uses: android-actions/setup-android@v3
-      - run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          SDKMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          echo "sdkmanager=$SDKMANAGER ($ANDROID_HOME)"
+          "$SDKMANAGER" --version
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
           echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
           echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
       - name: Build display APK from source
